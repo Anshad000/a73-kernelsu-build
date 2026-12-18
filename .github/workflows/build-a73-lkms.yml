@@ -78,7 +78,6 @@ jobs:
           ./scripts/config --file out/.config -d LOCALVERSION_AUTO
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
             CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
-          cat out/include/generated/utsrelease.h
 
       - name: Build kernel
         working-directory: kernel
@@ -87,6 +86,11 @@ jobs:
           make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
             CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
             Image modules
+
+      - name: Verify kernel release string
+        run: |
+          grep UTS_RELEASE kernel/out/include/generated/utsrelease.h
+          grep -q "\"${EXPECTED_UTS}\"" kernel/out/include/generated/utsrelease.h
 
       - name: Patch DFRoot for A73
         run: python3 scripts/patch_dfroot_a73.py dfroot
