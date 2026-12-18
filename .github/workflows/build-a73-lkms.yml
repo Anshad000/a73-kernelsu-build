@@ -137,16 +137,9 @@ jobs:
               | grep -v 'LLVM ERROR: IO failure' | tail -n 80 || true
             exit "$rc"
           fi
-          make -j2 O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
-            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
-            DISABLE_WRAPPER=1 KCFLAGS="-Wno-error" modules 2>&1 | tee /tmp/build-modules.log
-          rc=${PIPESTATUS[0]}
-          if [ "$rc" -ne 0 ]; then
-            echo "=== modules build failed (rc=$rc); filtered errors ==="
-            grep -nE 'error:|fatal error|Killed|No space|Error [0-9]|undefined reference' /tmp/build-modules.log \
-              | grep -v 'LLVM ERROR: IO failure' | tail -n 80 || true
-            exit "$rc"
-          fi
+          # In-tree device modules are not needed for this project. vmlinux and
+          # Module.symvers from the Image build are enough for external modules.
+          ls -l out/vmlinux out/Module.symvers
           df -h
 
       - name: Verify kernel release string
