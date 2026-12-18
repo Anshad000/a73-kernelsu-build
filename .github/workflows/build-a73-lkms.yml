@@ -47,6 +47,269 @@ jobs:
           curl -fsSL -o kernelsu-samsung.patch "$RMPATCH_URL"
           (cd kernelsu && git apply ../kernelsu-samsung.patch)
 
+      - name: Apply KernelSU 5.4 compatibility patches
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          root = Path('kernelsu/kernel')
+
+          header = "\n".join([
+              "#ifndef _KSU_COMPAT_5_4_H",
+              "#define _KSU_COMPAT_5_4_H",
+              "#include <linux/version.h>",
+              "#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)",
+              "#ifndef TWA_RESUME",
+              "#define TWA_RESUME true",
+              "#endif",
+              "#define strncpy_from_user_nofault(dst, src, n) strncpy_from_unsafe_user((dst), (const void __user *)(src), (n))",
+              "#define copy_from_user_nofault(dst, src, n) probe_user_read((dst), (const void __user *)(src), (n))",
+              "#define copy_to_user_nofault(dst, src, n) probe_user_write((void __user *)(dst), (const void *)(src), (n))",
+              "#define copy_to_kernel_nofault(dst, src, n) probe_kernel_write((dst), (const void *)(src), (n))",
+              "#define copy_from_kernel_nofault(dst, src, n) probe_kernel_read((dst), (const void *)(src), (n))",
+              "#ifndef current_user_stack_pointer",
+              "#define current_user_stack_pointer() user_stack_pointer(task_pt_regs(current))",
+              "#endif",
+              "#endif",
+              "#endif",
+              "",
+          ])
+          compat = root / "include" / "ksu_compat_5_4.h"
+          compat.write_text(header)
+
+          for p in list(root.rglob("*.c")) + list(root.rglob("*.h")):
+              if p == compat:
+                  continue
+              try:
+                  s = p.read_text()
+              except UnicodeDecodeError:
+                  continue
+              o = s
+              if p.name == "sucompat.c":
+                  s = s.replace("#include <linux/pgtable.h>",
+                                "#include <asm/pgtable.h>\n#include <asm/ptrace.h>\n#include <linux/sched/task_stack.h>")
+              else:
+                  s = s.replace("#include <linux/pgtable.h>", "#include <asm/pgtable.h>")
+              s = s.replace("#include <linux/container_of.h>", "#include <linux/kernel.h>")
+              s = s.replace("#include <linux/minmax.h>", "#include <linux/kernel.h>")
+              s = s.replace("#include <linux/stdarg.h>", "#include <linux/kernel.h>")
+              s = s.replace("#include <linux/align.h>", "#include <linux/kernel.h>")
+              if s != o:
+                  p.write_text(s)
+
+          def patch(path, old, new, label):
+              s = path.read_text()
+              if new in s:
+                  print(path, label, "already patched")
+                  return
+              if old not in s:
+                  print(path, label, "ANCHOR NOT FOUND")
+                  raise SystemExit(1)
+              path.write_text(s.replace(old, new, 1))
+              print(path, label, "patched")
+
+          fw = root / "infra" / "file_wrapper.c"
+          s = fw.read_text()
+          old = "\n".join([
+              "    error = security_inode_init_security_anon(inode, &qname, context_inode);",
+              "    if (error) {",
+              "        iput(inode);",
+              "        return ERR_PTR(error);",
+              "    }",
+              "",
+          ])
+          new = "\n".join([
+              "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)",
+              "    error = security_inode_init_security_anon(inode, &qname, context_inode);",
+              "    if (error) {",
+              "        iput(inode);",
+              "        return ERR_PTR(error);",
+              "    }",
+              "#else",
+              "    (void)qname;",
+              "    (void)context_inode;",
+              "    (void)error;",
+              "#endif",
+              "",
+          ])
+          if old in s:
+              fw.write_text(s.replace(old, new, 1))
+              print("file_wrapper patched")
+          elif new not in s:
+              raise SystemExit("file_wrapper anchor missing")
+
+          pk = root / "manager" / "pkg_observer.c"
+          s = pk.read_text()
+          if "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\nstatic int ksu_handle_inode_event" not in s:
+              i = s.find("static int ksu_handle_inode_event(")
+              j = s.find("static int add_mark_on_inode(")
+              if i < 0 or j < 0:
+                  raise SystemExit("pkg_observer anchors missing")
+              new_block = "\n".join([
+                  "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)",
+                  "static int ksu_handle_inode_event(struct fsnotify_mark *mark, u32 mask, struct inode *inode, struct inode *dir,",
+                  "                                  const struct qstr *file_name, u32 cookie)",
+                  "{",
+                  "    if (!file_name)",
+                  "        return 0;",
+                  "    if (mask & FS_ISDIR)",
+                  "        return 0;",
+                  "    if (file_name->len == 13 && !memcmp(file_name->name, \"packages.list\", 13)) {",
+                  "        pr_info(\"packages.list detected: %d\\n\", mask);",
+                  "        track_throne(false);",
+                  "    }",
+                  "    return 0;",
+                  "}",
+                  "",
+                  "static const struct fsnotify_ops ksu_ops = {",
+                  "    .handle_inode_event = ksu_handle_inode_event,",
+                  "};",
+                  "#else",
+                  "static int ksu_handle_event(struct fsnotify_group *group, struct inode *inode, u32 mask, const void *data,",
+                  "                            int data_type, const struct qstr *file_name, u32 cookie, struct fsnotify_iter_info *iter_info)",
+                  "{",
+                  "    (void)group; (void)inode; (void)data_type; (void)cookie; (void)iter_info;",
+                  "    if (mask & FS_ISDIR)",
+                  "        return 0;",
+                  "    if (file_name && file_name->len == 13 && !memcmp(file_name->name, \"packages.list\", 13)) {",
+                  "        pr_info(\"packages.list detected: %d\\n\", mask);",
+                  "        track_throne(false);",
+                  "    }",
+                  "    return 0;",
+                  "}",
+                  "",
+                  "static const struct fsnotify_ops ksu_ops = {",
+                  "    .handle_event = ksu_handle_event,",
+                  "};",
+                  "#endif",
+                  "",
+                  "",
+              ])
+              pk.write_text(s[:i] + new_block + s[j:])
+              print("pkg_observer patched")
+
+          ap = root / "policy" / "app_profile.c"
+          s = ap.read_text()
+          old = "    current->seccomp.mode = 0;\n    current->seccomp.filter = NULL;\n    atomic_set(&current->seccomp.filter_count, 0);\n"
+          new = "    current->seccomp.mode = 0;\n    current->seccomp.filter = NULL;\n#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n    atomic_set(&current->seccomp.filter_count, 0);\n#endif\n"
+          if old in s:
+              ap.write_text(s.replace(old, new, 1))
+              print("app_profile filter_count patched")
+          elif new not in s:
+              raise SystemExit("app_profile filter_count anchor missing")
+          s = ap.read_text()
+          old = "    seccomp_filter_release(fake);\n"
+          new = "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n    seccomp_filter_release(fake);\n#else\n    put_seccomp_filter(fake);\n#endif\n"
+          if old in s:
+              ap.write_text(s.replace(old, new, 1))
+              print("app_profile seccomp release patched")
+          elif new not in s:
+              raise SystemExit("app_profile seccomp release anchor missing")
+
+          ku = root / "feature" / "kernel_umount.c"
+          s = ku.read_text()
+          old = "\n".join([
+              "extern int path_umount(struct path *path, int flags);",
+              "",
+              "static void ksu_umount_mnt(const char *mnt, struct path *path, int flags)",
+              "{",
+              "    int err = path_umount(path, flags);",
+              "    if (err) {",
+              "        pr_info(\"umount %s failed: %d\\n\", mnt, err);",
+              "    }",
+              "}",
+              "",
+          ])
+          new = "\n".join([
+              "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)",
+              "extern int path_umount(struct path *path, int flags);",
+              "",
+              "static void ksu_umount_mnt(const char *mnt, struct path *path, int flags)",
+              "{",
+              "    int err = path_umount(path, flags);",
+              "    if (err) {",
+              "        pr_info(\"umount %s failed: %d\\n\", mnt, err);",
+              "    }",
+              "}",
+              "#else",
+              "static void ksu_umount_mnt(const char *mnt, struct path *path, int flags)",
+              "{",
+              "    (void)mnt; (void)path; (void)flags;",
+              "}",
+              "#endif",
+              "",
+          ])
+          if old in s:
+              ku.write_text(s.replace(old, new, 1))
+              print("kernel_umount patched")
+          elif new not in s:
+              raise SystemExit("kernel_umount anchor missing")
+
+          (root / "infra" / "su_mount_ns.c").write_text("\n".join([
+              "#include <linux/types.h>",
+              "#include \"infra/su_mount_ns.h\"",
+              "",
+              "void setup_mount_ns(int32_t ns_mode)",
+              "{",
+              "    (void)ns_mode;",
+              "}",
+              "",
+          ]))
+
+          (root / "selinux" / "rules.c").write_text("\n".join([
+              "#include <linux/types.h>",
+              "#include <linux/errno.h>",
+              "#include <linux/printk.h>",
+              "#include <linux/uaccess.h>",
+              "#include \"selinux/selinux.h\"",
+              "",
+              "struct selinux_policy;",
+              "struct selinux_policy *backup_sepolicy = 0;",
+              "",
+              "void apply_kernelsu_rules(void)",
+              "{",
+              "    pr_info(\"ksu: 5.4 build skips sepolicy rules (SELinux stays permissive)\\n\");",
+              "}",
+              "",
+              "int handle_sepolicy(void __user *user_data, u64 data_len)",
+              "{",
+              "    (void)user_data; (void)data_len;",
+              "    return -EOPNOTSUPP;",
+              "}",
+              "",
+          ]))
+
+          (root / "selinux" / "sepolicy.c").write_text("#include <linux/types.h>\n")
+
+          (root / "feature" / "selinux_hide.c").write_text("\n".join([
+              "#include <linux/types.h>",
+              "#include \"feature/selinux_hide.h\"",
+              "",
+              "void ksu_selinux_hide_init(void) {}",
+              "void ksu_selinux_hide_exit(void) {}",
+              "void ksu_selinux_hide_drop_backup_if_unused(void) {}",
+              "void ksu_selinux_hide_handle_second_stage(void) {}",
+              "void ksu_selinux_hide_handle_post_fs_data(void) {}",
+              "",
+          ]))
+
+          ic = root / "core" / "init.c"
+          s = ic.read_text()
+          old = "        if (!getenforce()) {\n            pr_info(\"Permissive SELinux, enforcing\\n\");\n            setenforce(true);\n        }\n"
+          new = "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n        if (!getenforce()) {\n            pr_info(\"Permissive SELinux, enforcing\\n\");\n            setenforce(true);\n        }\n#else\n        pr_info(\"ksu: 5.4 build keeps SELinux permissive\\n\");\n#endif\n"
+          if old in s:
+              ic.write_text(s.replace(old, new, 1))
+              print("core/init.c permissive patch applied")
+          elif new not in s:
+              raise SystemExit("core/init.c permissive anchor missing")
+
+          kb = root / "Kbuild"
+          s = kb.read_text()
+          if "ksu_compat_5_4.h" not in s:
+              s += "\nccflags-y += -include $(KSU_KERNEL_DIR)/include/ksu_compat_5_4.h\n"
+              kb.write_text(s)
+          print("5.4 compatibility patches applied")
+          PY
+
       - name: Quiet CC_VERSION_TEXT pipe noise
         run: |
           python3 - <<'PY'
@@ -180,12 +443,12 @@ jobs:
 
       - name: Build kernelsu.ko for 5.4 (Samsung KDP/RKP/DEFEX, experimental)
         id: ksu
-        continue-on-error: true
         run: |
           export PATH="$HOME/make43/bin:$GITHUB_WORKSPACE/toolchain/bin:$PATH"
           # Force an empty __versions section: Root My Galaxy's ksud late-loader
           # resolves undefined symbols from /proc/kallsyms instead of CRCs.
           mv kernel/out/Module.symvers kernel/out/Module.symvers.disable || true
+          set +e
           make -C kernel/out M="$PWD/kernelsu/kernel" ARCH=arm64 \
             LLVM=1 LLVM_IAS=1 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
             CROSS_COMPILE=aarch64-linux-gnu- DISABLE_WRAPPER=1 KCFLAGS="-Wno-error" \
@@ -194,12 +457,21 @@ jobs:
             CONFIG_KSU_SAMSUNG_RKP=y \
             CONFIG_KSU_SAMSUNG_DEFEX=y \
             CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT=y \
-            KBUILD_MODPOST_WARN=1 modules
+            KBUILD_MODPOST_WARN=1 modules 2>&1 | tee /tmp/ksu-build.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            echo "=== kernelsu.ko build failed (rc=$rc); filtered errors ==="
+            grep -nE 'error:|fatal error|No such file|No rule|Stop\.|undefined|Killed|No space' /tmp/ksu-build.log \
+              | grep -v 'LLVM ERROR: IO failure' | tail -n 100 || true
+            exit "$rc"
+          fi
           cp kernelsu/kernel/kernelsu.ko artifacts/kernelsu-android11-5.4.ko
           strings artifacts/kernelsu-android11-5.4.ko | grep '^vermagic=' || true
           llvm-readelf -SW artifacts/kernelsu-android11-5.4.ko | grep -E '__versions|\.symtab' || true
           cc kernelsu/kernel/tools/check_symbol.c -o check_symbol
-          ./check_symbol artifacts/kernelsu-android11-5.4.ko kernel/out/vmlinux || true
+          set +e
+          ./check_symbol artifacts/kernelsu-android11-5.4.ko kernel/out/vmlinux
+          echo "check_symbol exit: $?"
 
       - name: Upload LKM artifacts
         if: always()
