@@ -302,6 +302,96 @@ jobs:
           elif new not in s:
               raise SystemExit("core/init.c permissive anchor missing")
 
+          # 5.4 has no __NR_faccessat2 syscall; drop its kprobe code
+          shm = root / "hook" / "syscall_hook_manager.c"
+          s = shm.read_text()
+          blocks = [
+              "\n".join([
+                  "static long __nocfi samsung_sucompat_faccessat2(const struct pt_regs *regs)",
+                  "{",
+                  "    struct pt_regs *syscall_regs = (struct pt_regs *)regs;",
+                  "    int syscall_nr = syscall_regs->syscallno;",
+                  "    long ret;",
+                  "",
+                  "    syscall_regs->syscallno = SAMSUNG_SUCOMPAT_BYPASS_NR;",
+                  "    ret = ksu_hook_faccessat(__NR_faccessat2, regs);",
+                  "    syscall_regs->syscallno = syscall_nr;",
+                  "    return ret;",
+                  "}",
+              ]),
+              "\n".join([
+                  "static int samsung_sucompat_faccessat2_pre_handler(struct kprobe *probe, struct pt_regs *regs)",
+                  "{",
+                  "    if (!samsung_sucompat_should_redirect(__NR_faccessat2))",
+                  "        return 0;",
+                  "",
+                  "    instruction_pointer_set(regs, (unsigned long)samsung_sucompat_faccessat2);",
+                  "    return 1;",
+                  "}",
+              ]),
+              "\n".join([
+                  "static struct kprobe samsung_sucompat_faccessat2_kprobe = {",
+                  "    .pre_handler = samsung_sucompat_faccessat2_pre_handler,",
+                  "};",
+              ]),
+              "\n".join([
+                  "    samsung_sucompat_faccessat2_kprobe.addr =",
+                  "        (kprobe_opcode_t *)READ_ONCE(ksu_syscall_table[__NR_faccessat2]);",
+              ]),
+              "\n".join([
+                  "    ret = register_kprobe(&samsung_sucompat_faccessat2_kprobe);",
+                  "    if (ret)",
+                  "        goto unregister_statx;",
+              ]),
+              "    unregister_kprobe(&samsung_sucompat_faccessat2_kprobe);",
+          ]
+          for blk in blocks:
+              wrapped = "#ifdef __NR_faccessat2\n" + blk + "\n#endif"
+              if blk not in s:
+                  print("faccessat2 block already guarded or missing:", blk.splitlines()[0])
+                  continue
+              s = s.replace(blk, wrapped, 1)
+          shm.write_text(s)
+          print("syscall_hook_manager faccessat2 guards applied")
+
+          (root / "infra" / "seccomp_cache.c").write_text("\n".join([
+              "#include <linux/types.h>",
+              "#include \"infra/seccomp_cache.h\"",
+              "",
+              "void ksu_seccomp_clear_cache(struct seccomp_filter *filter, int nr)",
+              "{",
+              "    (void)filter; (void)nr;",
+              "}",
+              "",
+              "void ksu_seccomp_allow_cache(struct seccomp_filter *filter, int nr)",
+              "{",
+              "    (void)filter; (void)nr;",
+              "}",
+              "",
+          ]))
+
+          pk = root / "manager" / "pkg_observer.c"
+          s = pk.read_text()
+          old = "    if (fsnotify_add_inode_mark(m, inode, 0)) {"
+          new = "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n    if (fsnotify_add_inode_mark(m, inode, 0)) {\n#else\n    if (fsnotify_add_inode_mark(m, g, inode, 0)) {\n#endif"
+          if old in s:
+              pk.write_text(s.replace(old, new, 1))
+              print("pkg_observer fsnotify_add_inode_mark patched")
+          elif new not in s:
+              raise SystemExit("pkg_observer add_inode_mark anchor missing")
+
+          pm = root / "hook" / "arm64" / "patch_memory.c"
+          s = pm.read_text()
+          if "#include <linux/mm.h>" not in s:
+              if '#include "linux/uaccess.h"' in s:
+                  s = s.replace('#include "linux/uaccess.h"', '#include "linux/uaccess.h"\n#include <linux/mm.h>\n#include <asm/pgtable.h>', 1)
+              elif '#include <linux/uaccess.h>' in s:
+                  s = s.replace('#include <linux/uaccess.h>', '#include <linux/uaccess.h>\n#include <linux/mm.h>\n#include <asm/pgtable.h>', 1)
+              else:
+                  raise SystemExit("patch_memory uaccess include missing")
+              pm.write_text(s)
+              print("patch_memory includes patched")
+
           kb = root / "Kbuild"
           s = kb.read_text()
           if "ksu_compat_5_4.h" not in s:
@@ -468,10 +558,9 @@ jobs:
           cp kernelsu/kernel/kernelsu.ko artifacts/kernelsu-android11-5.4.ko
           strings artifacts/kernelsu-android11-5.4.ko | grep '^vermagic=' || true
           llvm-readelf -SW artifacts/kernelsu-android11-5.4.ko | grep -E '__versions|\.symtab' || true
+          set -e
           cc kernelsu/kernel/tools/check_symbol.c -o check_symbol
-          set +e
           ./check_symbol artifacts/kernelsu-android11-5.4.ko kernel/out/vmlinux
-          echo "check_symbol exit: $?"
 
       - name: Upload LKM artifacts
         if: always()
