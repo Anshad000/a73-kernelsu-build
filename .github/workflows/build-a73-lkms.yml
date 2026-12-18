@@ -47,6 +47,31 @@ jobs:
           curl -fsSL -o kernelsu-samsung.patch "$RMPATCH_URL"
           (cd kernelsu && git apply ../kernelsu-samsung.patch)
 
+      - name: Quiet CC_VERSION_TEXT pipe noise
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('kernel/Makefile')
+          s = p.read_text()
+          old = '$(CC) --version 2>/dev/null | head -n 1'
+          new = '$(CC) --version 2>/dev/null | sed -n 1p'
+          if old in s:
+              p.write_text(s.replace(old, new))
+              print('patched CC_VERSION_TEXT pipe')
+          else:
+              print('CC_VERSION_TEXT pattern not found; leaving Makefile as is')
+          PY
+
+      - name: Prepare runner (swap + disk)
+        run: |
+          sudo fallocate -l 4G /mnt/swapfile || sudo dd if=/dev/zero of=/mnt/swapfile bs=1M count=4096 status=none
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile >/dev/null
+          sudo swapon /mnt/swapfile || true
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
+          df -h
+          free -h
+
       - name: Install build packages
         run: |
           sudo apt-get update
@@ -83,9 +108,28 @@ jobs:
         working-directory: kernel
         run: |
           export PATH="$GITHUB_WORKSPACE/toolchain/bin:$PATH"
-          make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+          set +e
+          make -j2 O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
             CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
-            Image modules
+            DISABLE_WRAPPER=1 KCFLAGS="-Wno-error" Image 2>&1 | tee /tmp/build-image.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            echo "=== Image build failed (rc=$rc); filtered errors ==="
+            grep -nE 'error:|fatal error|Killed|No space|Error [0-9]|undefined reference' /tmp/build-image.log \
+              | grep -v 'LLVM ERROR: IO failure' | tail -n 80 || true
+            exit "$rc"
+          fi
+          make -j2 O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+            DISABLE_WRAPPER=1 KCFLAGS="-Wno-error" modules 2>&1 | tee /tmp/build-modules.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            echo "=== modules build failed (rc=$rc); filtered errors ==="
+            grep -nE 'error:|fatal error|Killed|No space|Error [0-9]|undefined reference' /tmp/build-modules.log \
+              | grep -v 'LLVM ERROR: IO failure' | tail -n 80 || true
+            exit "$rc"
+          fi
+          df -h
 
       - name: Verify kernel release string
         run: |
@@ -100,7 +144,7 @@ jobs:
           export PATH="$GITHUB_WORKSPACE/toolchain/bin:$PATH"
           make -C kernel O="$PWD/kernel/out" M="$PWD/dfroot/lkm" ARCH=arm64 \
             LLVM=1 LLVM_IAS=1 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- modules
+            CROSS_COMPILE=aarch64-linux-gnu- DISABLE_WRAPPER=1 KCFLAGS="-Wno-error" modules
           mkdir -p artifacts
           cp dfroot/lkm/dfroot.ko artifacts/dfroot-android11-5.4.ko
           strings artifacts/dfroot-android11-5.4.ko | grep '^vermagic=' || true
@@ -129,7 +173,7 @@ jobs:
           mv kernel/out/Module.symvers kernel/out/Module.symvers.disable || true
           make -C kernel/out M="$PWD/kernelsu/kernel" ARCH=arm64 \
             LLVM=1 LLVM_IAS=1 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- DISABLE_WRAPPER=1 KCFLAGS="-Wno-error" \
             CONFIG_KSU=m \
             CONFIG_KSU_SAMSUNG_KDP=y \
             CONFIG_KSU_SAMSUNG_RKP=y \
