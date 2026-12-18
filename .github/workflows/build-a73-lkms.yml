@@ -1,0 +1,260 @@
+name: Build A73 KernelSU Stack
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ARCH: arm64
+  DEFCONFIG: vendor/a73xq_eur_open_defconfig
+  # Reproduce the phone's exact UTS_RELEASE:
+  # 5.4.289 + CONFIG_LOCALVERSION(-qgki) + LOCALVERSION + -ab$(BUILD_NUMBER)
+  LOCALVERSION: "-32200428"
+  BUILD_NUMBER: "A736BXXSCGZF1"
+  EXPECTED_UTS: "5.4.289-qgki-32200428-abA736BXXSCGZF1"
+  CROSS_COMPILE: aarch64-linux-gnu-
+  CLANG_TRIPLE: aarch64-linux-gnu-
+  CC: clang
+  LLVM: "1"
+  LLVM_IAS: "1"
+  CLANG_COMMIT: "431c74471920f3f9b0517692fb69515c023bde41"
+  CLANG_DIR: clang-r383902b
+  RMPATCH_URL: "https://raw.githubusercontent.com/BuSung-dev/Root-My-Galaxy-Payloads/main/kernelsu/patches/KernelSU-v3.2.5-samsung-kdp-rkp-defex.patch"
+  KSU_TOOLCHAIN_BIN: "${{ github.workspace }}/toolchain/bin"
+
+jobs:
+  modules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Checkout workflow repo (scripts)
+        uses: actions/checkout@v4
+
+      - name: Checkout A73 kernel source
+        uses: actions/checkout@v4
+        with:
+          repository: Anshad000/a73xq-kernel-source
+          path: kernel
+          fetch-depth: 1
+
+      - name: Clone DFRoot v4.7 and patched KernelSU v3.2.5
+        run: |
+          git clone --depth 1 --branch v4.7 https://github.com/diabl0w/DFRoot.git dfroot
+          # Full history is needed for KernelSU's KSU_VERSION (git rev-list --count).
+          git clone --branch v3.2.5 https://github.com/tiann/KernelSU.git kernelsu
+          curl -fsSL -o kernelsu-samsung.patch "$RMPATCH_URL"
+          (cd kernelsu && git apply ../kernelsu-samsung.patch)
+
+      - name: Install build packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev cpio zip unzip python3 \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: Download AOSP Clang r383902b
+        run: |
+          mkdir -p toolchain
+          URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/${CLANG_COMMIT}/${CLANG_DIR}.tar.gz"
+          for i in 1 2 3 4 5; do
+            if curl -fL --retry 3 --connect-timeout 30 -o clang.tar.gz "$URL"; then break; fi
+            echo "download failed, retry $i"; rm -f clang.tar.gz; sleep $((i * 10))
+          done
+          test -s clang.tar.gz
+          tar -C toolchain -xzf clang.tar.gz
+          rm -f clang.tar.gz
+          export PATH="$PWD/toolchain/bin:$PATH"
+          clang --version
+          ld.lld --version
+
+      - name: Configure kernel
+        working-directory: kernel
+        run: |
+          export PATH="$GITHUB_WORKSPACE/toolchain/bin:$PATH"
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+            vendor/a73xq_eur_open_defconfig
+          ./scripts/config --file out/.config -d LOCALVERSION_AUTO
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          cat out/include/generated/utsrelease.h
+
+      - name: Build kernel
+        working-directory: kernel
+        run: |
+          export PATH="$GITHUB_WORKSPACE/toolchain/bin:$PATH"
+          make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+            Image modules
+
+      - name: Patch DFRoot for A73
+        run: python3 scripts/patch_dfroot_a73.py dfroot
+
+      - name: Build dfroot.ko
+        run: |
+          export PATH="$GITHUB_WORKSPACE/toolchain/bin:$PATH"
+          make -C kernel O="$PWD/kernel/out" M="$PWD/dfroot/lkm" ARCH=arm64 \
+            LLVM=1 LLVM_IAS=1 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- modules
+          mkdir -p artifacts
+          cp dfroot/lkm/dfroot.ko artifacts/dfroot-android11-5.4.ko
+          strings artifacts/dfroot-android11-5.4.ko | grep '^vermagic=' || true
+          if ! strings artifacts/dfroot-android11-5.4.ko | grep -q "vermagic=${EXPECTED_UTS}"; then
+            echo "ERROR: vermagic does not match ${EXPECTED_UTS}"
+            exit 1
+          fi
+
+      - name: Generate SELinux headers for external module
+        run: |
+          mkdir -p kernel/out/security/selinux
+          if [ ! -f kernel/out/security/selinux/flask.h ] && [ -x kernel/out/scripts/selinux/genheaders/genheaders ]; then
+            kernel/out/scripts/selinux/genheaders/genheaders \
+              "$PWD/kernel/out/security/selinux/flask.h" \
+              "$PWD/kernel/out/security/selinux/av_permissions.h"
+          fi
+          ls -l kernel/out/security/selinux || true
+
+      - name: Build kernelsu.ko for 5.4 (Samsung KDP/RKP/DEFEX, experimental)
+        id: ksu
+        continue-on-error: true
+        run: |
+          export PATH="$GITHUB_WORKSPACE/toolchain/bin:$PATH"
+          # Force an empty __versions section: Root My Galaxy's ksud late-loader
+          # resolves undefined symbols from /proc/kallsyms instead of CRCs.
+          mv kernel/out/Module.symvers kernel/out/Module.symvers.disable || true
+          make -C kernel/out M="$PWD/kernelsu/kernel" ARCH=arm64 \
+            LLVM=1 LLVM_IAS=1 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CONFIG_KSU=m \
+            CONFIG_KSU_SAMSUNG_KDP=y \
+            CONFIG_KSU_SAMSUNG_RKP=y \
+            CONFIG_KSU_SAMSUNG_DEFEX=y \
+            CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT=y \
+            KBUILD_MODPOST_WARN=1 modules
+          cp kernelsu/kernel/kernelsu.ko artifacts/kernelsu-android11-5.4.ko
+          strings artifacts/kernelsu-android11-5.4.ko | grep '^vermagic=' || true
+          llvm-readelf -SW artifacts/kernelsu-android11-5.4.ko | grep -E '__versions|\.symtab' || true
+          cc kernelsu/kernel/tools/check_symbol.c -o check_symbol
+          ./check_symbol artifacts/kernelsu-android11-5.4.ko kernel/out/vmlinux || true
+
+      - name: Upload LKM artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: a73-5.4-lkms
+          path: artifacts/*
+          if-no-files-found: ignore
+
+  ksud:
+    needs: modules
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Download LKM artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: a73-5.4-lkms
+          path: artifacts
+
+      - name: Prepare patched KernelSU v3.2.5 with embedded 5.4 module
+        run: |
+          test -f artifacts/kernelsu-android11-5.4.ko
+          git clone --branch v3.2.5 https://github.com/tiann/KernelSU.git kernelsu
+          curl -fsSL -o kernelsu-samsung.patch "$RMPATCH_URL"
+          (cd kernelsu && git apply ../kernelsu-samsung.patch)
+          mkdir -p kernelsu/userspace/ksud/bin/aarch64
+          cp artifacts/kernelsu-android11-5.4.ko \
+             kernelsu/userspace/ksud/bin/aarch64/android11-5.4_kernelsu.ko
+
+      - name: Install Rust with Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager --install "ndk;29.0.14206865"
+
+      - name: Build ksud
+        working-directory: kernelsu
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          NDK="$SDK_ROOT/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64"
+          export PATH="$NDK/bin:$PATH"
+          export LIBCLANG_PATH="$NDK/lib"
+          export CC_aarch64_linux_android="$NDK/bin/aarch64-linux-android32-clang"
+          export AR_aarch64_linux_android="$NDK/bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK/bin/aarch64-linux-android32-clang"
+          cargo build --release --target aarch64-linux-android -p ksud
+
+      - name: Upload ksud
+        uses: actions/upload-artifact@v4
+        with:
+          name: ksud-a73-5.4
+          path: kernelsu/target/aarch64-linux-android/release/ksud
+
+  apk:
+    needs: [modules, ksud]
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout workflow repo (scripts)
+        uses: actions/checkout@v4
+
+      - name: Download LKM artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: a73-5.4-lkms
+          path: artifacts
+
+      - name: Download ksud artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ksud-a73-5.4
+          path: ksud-artifact
+
+      - name: Clone and patch DFRoot v4.7
+        run: |
+          git clone --depth 1 --branch v4.7 https://github.com/diabl0w/DFRoot.git dfroot
+          python3 scripts/patch_dfroot_a73.py dfroot
+          cp artifacts/dfroot-android11-5.4.ko dfroot/app/src/main/jni/ko/dfroot-android11-5.4.ko
+          mkdir -p dfroot/app/src/main/jniLibs/arm64-v8a
+          cp ksud-artifact/ksud dfroot/app/src/main/jniLibs/arm64-v8a/libksud.so
+          chmod +x dfroot/app/src/main/jniLibs/arm64-v8a/libksud.so
+          ls -l dfroot/app/src/main/jni/ko/ dfroot/app/src/main/jniLibs/arm64-v8a/
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager --install \
+            "platforms;android-37" \
+            "build-tools;37.0.0" \
+            "ndk;29.0.14206865" \
+            "cmake;3.22.1"
+
+      - name: Build DFRoot debug APK
+        working-directory: dfroot
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug --no-daemon
+
+      - name: Upload DFRoot APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: dfroot-a73-kernelsu-debug
+          path: dfroot/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
