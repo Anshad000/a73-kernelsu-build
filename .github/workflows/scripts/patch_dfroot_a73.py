@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Patch DFRoot v4.7 for the SM-A736B KernelSU route.
+
+Usage:
+    python3 patch_dfroot_a73.py <path-to-DFRoot-source-root>
+
+Applies:
+  - lkm/dfroot.c            5.4 selinux_enforcing fallback
+  - app/src/main/jni/exp.c  embeds + selects dfroot-android11-5.4.ko
+  - app/src/main/jni/CMakeLists.txt  adds the ko to KO_FILES
+  - app/src/main/jni/bootstrap.c     stages .ksud-stage, passes --kmi android11-5.4
+  - app/src/main/java/df/root/ExploitRunner.java  stages DFRoot's bundled libksud.so
+  - app/build.gradle.kts             pins NDK 29.0.14206865
+
+Idempotent: running it twice is safe.
+"""
+import pathlib
+import sys
+
+NEW_SELINUX_BLOCK = """    // Disable SELinux.
+    // 5.7+ has struct selinux_state with the enforcing bool first;
+    // 5.4 and older have a plain int selinux_enforcing.
+    selinux_state = (bool *)get_addr("selinux_state");
+    if (selinux_state) {
+        WRITE_ONCE(*selinux_state, false);
+        pr_info("dfroot: selinux_state permissive\\n");
+    } else {
+        int *selinux_enforcing = (int *)get_addr("selinux_enforcing");
+        if (selinux_enforcing) {
+            WRITE_ONCE(*selinux_enforcing, 0);
+            pr_info("dfroot: selinux_enforcing permissive\\n");
+        } else {
+            pr_warn("dfroot: selinux state symbol not found, patching avc checks\\n");
+        }
+    }
+
+    // Patch the SELinux checks themselves if the state write was a no-op
+    // (CONFIG_SECURITY_SELINUX_DEVELOP=n) or if no state symbol existed.
+    if (!selinux_state || READ_ONCE(*selinux_state)) {
+"""
+
+KO_INCBIN = (
+    '    ".global dfroot_ko_11_5_4_start\\n.global dfroot_ko_11_5_4_end\\n"\n'
+    '    "dfroot_ko_11_5_4_start:\\n.incbin \\"ko/dfroot-android11-5.4.ko\\"\\n'
+    'dfroot_ko_11_5_4_end:\\n"\n'
+)
+
+KSUD_STAGE_HELPER = """static int stage_ksud_for_late_load(void)
+{
+    int in = open(KSUD_STAGE, O_RDONLY | O_CLOEXEC);
+    if (in < 0)
+        return -1;
+    int out = open("/data/local/tmp/.ksud-stage",
+                   O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
+    if (out < 0) {
+        close(in);
+        return -1;
+    }
+
+    char buf[65536];
+    ssize_t n;
+    int rc = 0;
+    while ((n = read(in, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(out, buf + off, (size_t)(n - off));
+            if (w <= 0) {
+                rc = -1;
+                break;
+            }
+            off += w;
+        }
+        if (rc)
+            break;
+    }
+    if (n < 0)
+        rc = -1;
+    close(in);
+    close(out);
+
+    if (rc == 0) {
+        chown("/data/local/tmp/.ksud-stage", 0, 0);
+        chmod("/data/local/tmp/.ksud-stage", 0755);
+    }
+    return rc;
+}
+
+"""
+
+
+def replace_once(path: pathlib.Path, text: str, old: str, new: str, label: str) -> str:
+    if new in text:
+        print(f"{path}: {label}: already patched")
+        return text
+    if old not in text:
+        raise SystemExit(f"{path}: anchor not found for {label}")
+    print(f"{path}: patched {label}")
+    return text.replace(old, new, 1)
+
+
+def patch_dfroot_c(path: pathlib.Path) -> None:
+    text = path.read_text()
+    if "selinux_enforcing" in text:
+        print(f"{path}: already patched")
+        return
+    start = text.find("    // Disable SELinux\n")
+    if start < 0:
+        raise SystemExit(f"{path}: could not find '// Disable SELinux' block")
+    marker = "    if (READ_ONCE(*selinux_state)) {\n"
+    end = text.find(marker, start)
+    if end < 0:
+        raise SystemExit(f"{path}: could not find original selinux_state check")
+    end += len(marker)
+    path.write_text(text[:start] + NEW_SELINUX_BLOCK + text[end:])
+    print(f"{path}: patched 5.4 selinux_enforcing fallback")
+
+
+def patch_exp_c(path: pathlib.Path) -> None:
+    text = path.read_text()
+    if "dfroot_ko_11_5_4_start" in text:
+        print(f"{path}: already patched")
+        return
+
+    incbin_anchor = (
+        '    "dfroot_ko_12_5_10_start:\\n.incbin \\"ko/dfroot-android12-5.10.ko\\"\\n'
+        'dfroot_ko_12_5_10_end:\\n"\n'
+    )
+    text = replace_once(path, text, incbin_anchor, incbin_anchor + KO_INCBIN, "android12-5.10 incbin")
+
+    extern_anchor = "extern char dfroot_ko_12_5_10_start[], dfroot_ko_12_5_10_end[];\n"
+    text = replace_once(
+        path, text, extern_anchor,
+        extern_anchor + "extern char dfroot_ko_11_5_4_start[], dfroot_ko_11_5_4_end[];\n",
+        "android12-5.10 extern",
+    )
+
+    row_anchor = "        {12, 5, 10, dfroot_ko_12_5_10_start, dfroot_ko_12_5_10_end},\n"
+    text = replace_once(
+        path, text, row_anchor,
+        row_anchor + "        {11, 5, 4, dfroot_ko_11_5_4_start, dfroot_ko_11_5_4_end},\n",
+        "android12-5.10 table row",
+    )
+    path.write_text(text)
+
+
+def patch_cmake(path: pathlib.Path) -> None:
+    text = path.read_text()
+    if "dfroot-android11-5.4.ko" in text:
+        print(f"{path}: already patched")
+        return
+    anchor = "set(KO_FILES\n"
+    text = replace_once(
+        path, text, anchor,
+        anchor + '    "${JNI_DIR}/ko/dfroot-android11-5.4.ko"\n',
+        "KO_FILES",
+    )
+    path.write_text(text)
+
+
+def patch_bootstrap(path: pathlib.Path) -> None:
+    text = path.read_text()
+    if "--kmi" in text:
+        print(f"{path}: already patched")
+        return
+    main_anchor = "int main(void)\n{\n"
+    text = replace_once(path, text, main_anchor, KSUD_STAGE_HELPER + main_anchor, "stage helper")
+
+    old_call = (
+        '    if (run_ctx(NULL, (char *[]){ KSUD_STAGE, "late-load", '
+        '"--package-name", su_manager, NULL }) == 0) {\n'
+    )
+    new_call = (
+        '    stage_ksud_for_late_load();\n'
+        '    if (run_ctx(NULL, (char *[]){ KSUD_STAGE, "late-load", '
+        '"--package-name", su_manager, "--kmi", "android11-5.4", NULL }) == 0) {\n'
+    )
+    text = replace_once(path, text, old_call, new_call, "late-load argv")
+    path.write_text(text)
+
+
+def patch_exploit_runner(path: pathlib.Path) -> None:
+    text = path.read_text()
+    if 'new File(ctx.getApplicationInfo().nativeLibraryDir, "libksud.so")' in text:
+        print(f"{path}: already patched")
+        return
+    old = '        stageBin(ctx, new File(app.nativeLibraryDir, "libksud.so"), "ksud"); // stage for a predictable path\n'
+    new = '        stageBin(ctx, new File(ctx.getApplicationInfo().nativeLibraryDir, "libksud.so"), "ksud"); // stage custom ksud bundled with DFRoot\n'
+    text = replace_once(path, text, old, new, "ksud source")
+    path.write_text(text)
+
+
+def patch_gradle(path: pathlib.Path) -> None:
+    text = path.read_text()
+    if "ndkVersion" in text:
+        print(f"{path}: already patched")
+        return
+    anchor = "    compileSdk = 37\n"
+    text = replace_once(path, text, anchor, anchor + '    ndkVersion = "29.0.14206865"\n', "ndkVersion")
+    path.write_text(text)
+
+
+def main() -> None:
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: patch_dfroot_a73.py <DFRoot-source-root>")
+    root = pathlib.Path(sys.argv[1])
+    if not (root / "lkm" / "dfroot.c").is_file():
+        raise SystemExit(f"{root}: not a DFRoot source tree")
+
+    patch_dfroot_c(root / "lkm" / "dfroot.c")
+    patch_exp_c(root / "app" / "src" / "main" / "jni" / "exp.c")
+    patch_cmake(root / "app" / "src" / "main" / "jni" / "CMakeLists.txt")
+    patch_bootstrap(root / "app" / "src" / "main" / "jni" / "bootstrap.c")
+    patch_exploit_runner(
+        root / "app" / "src" / "main" / "java" / "df" / "root" / "ExploitRunner.java"
+    )
+    patch_gradle(root / "app" / "build.gradle.kts")
+
+
+if __name__ == "__main__":
+    main()
