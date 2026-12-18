@@ -76,7 +76,23 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bc bison flex libssl-dev libelf-dev cpio zip unzip python3 \
-            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+            build-essential gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: Build GNU Make 4.3
+        run: |
+          # Ubuntu 24.04 ships GNU make 4.4, which rejects this kernel's
+          # techpack audio Kbuild ("prerequisites cannot be defined in recipes").
+          for url in https://ftp.gnu.org/gnu/make/make-4.3.tar.gz https://mirrors.kernel.org/gnu/make/make-4.3.tar.gz; do
+            if curl -fL --retry 3 --connect-timeout 30 -o make-4.3.tar.gz "$url"; then break; fi
+            rm -f make-4.3.tar.gz
+          done
+          test -s make-4.3.tar.gz
+          tar xf make-4.3.tar.gz
+          cd make-4.3
+          ./configure --prefix="$HOME/make43" >/dev/null
+          make -j2 >/dev/null
+          make install >/dev/null
+          "$HOME/make43/bin/make" --version | head -n 1
 
       - name: Download AOSP Clang r383902b
         run: |
@@ -96,7 +112,8 @@ jobs:
       - name: Configure kernel
         working-directory: kernel
         run: |
-          export PATH="$GITHUB_WORKSPACE/toolchain/bin:$PATH"
+          export PATH="$HOME/make43/bin:$GITHUB_WORKSPACE/toolchain/bin:$PATH"
+          make --version | head -n 1
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
             CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
             vendor/a73xq_eur_open_defconfig
@@ -107,7 +124,8 @@ jobs:
       - name: Build kernel
         working-directory: kernel
         run: |
-          export PATH="$GITHUB_WORKSPACE/toolchain/bin:$PATH"
+          export PATH="$HOME/make43/bin:$GITHUB_WORKSPACE/toolchain/bin:$PATH"
+          make --version | head -n 1
           set +e
           make -j2 O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
             CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
@@ -141,7 +159,7 @@ jobs:
 
       - name: Build dfroot.ko
         run: |
-          export PATH="$GITHUB_WORKSPACE/toolchain/bin:$PATH"
+          export PATH="$HOME/make43/bin:$GITHUB_WORKSPACE/toolchain/bin:$PATH"
           make -C kernel O="$PWD/kernel/out" M="$PWD/dfroot/lkm" ARCH=arm64 \
             LLVM=1 LLVM_IAS=1 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
             CROSS_COMPILE=aarch64-linux-gnu- DISABLE_WRAPPER=1 KCFLAGS="-Wno-error" modules
@@ -167,7 +185,7 @@ jobs:
         id: ksu
         continue-on-error: true
         run: |
-          export PATH="$GITHUB_WORKSPACE/toolchain/bin:$PATH"
+          export PATH="$HOME/make43/bin:$GITHUB_WORKSPACE/toolchain/bin:$PATH"
           # Force an empty __versions section: Root My Galaxy's ksud late-loader
           # resolves undefined symbols from /proc/kallsyms instead of CRCs.
           mv kernel/out/Module.symvers kernel/out/Module.symvers.disable || true
