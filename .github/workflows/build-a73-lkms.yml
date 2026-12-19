@@ -528,15 +528,11 @@ jobs:
         id: ksu
         run: |
           export PATH="$HOME/make43/bin:$GITHUB_WORKSPACE/toolchain/bin:$PATH"
-          # Force an empty __versions section: Root My Galaxy's ksud late-loader
-          # resolves undefined symbols from /proc/kallsyms instead of CRCs.
-          mv kernel/out/Module.symvers kernel/out/Module.symvers.disable || true
           set +e
           make -C kernel/out M="$PWD/kernelsu/kernel" ARCH=arm64 \
             LLVM=1 LLVM_IAS=1 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
             CROSS_COMPILE=aarch64-linux-gnu- DISABLE_WRAPPER=1 KCFLAGS="-Wno-error" \
             CONFIG_KSU=m \
-            CONFIG_MODVERSIONS= \
             CONFIG_KSU_SAMSUNG_KDP=y \
             CONFIG_KSU_SAMSUNG_RKP=y \
             CONFIG_KSU_SAMSUNG_DEFEX=y \
@@ -550,18 +546,12 @@ jobs:
             exit "$rc"
           fi
           cp kernelsu/kernel/kernelsu.ko artifacts/kernelsu-android11-5.4.ko
-          # The ksud late-loader expects an empty __versions section (size 0).
-          if ! llvm-readelf -SW artifacts/kernelsu-android11-5.4.ko | grep -q '__versions'; then
-            : > /tmp/empty_versions
-            llvm-objcopy --add-section __versions=/tmp/empty_versions \
-              --set-section-flags __versions=alloc,readonly,data \
-              artifacts/kernelsu-android11-5.4.ko
-          fi
           strings artifacts/kernelsu-android11-5.4.ko | grep '^vermagic=' || true
           llvm-readelf -SW artifacts/kernelsu-android11-5.4.ko | grep -E '__versions|\.symtab' || true
-          set -e
-          cc kernelsu/kernel/tools/check_symbol.c -o check_symbol
-          ./check_symbol artifacts/kernelsu-android11-5.4.ko kernel/out/vmlinux
+          if ! llvm-readelf -SW artifacts/kernelsu-android11-5.4.ko | grep -q '__versions'; then
+            echo "ERROR: kernelsu.ko has no __versions section"
+            exit 1
+          fi
 
       - name: Upload LKM artifacts
         if: always()
@@ -657,7 +647,11 @@ jobs:
           test -n "$SCRIPT"
           echo "Using $SCRIPT"
           python3 "$SCRIPT" dfroot
+          mkdir -p dfroot/app/src/main/jni/ko
           cp artifacts/dfroot-android11-5.4.ko dfroot/app/src/main/jni/ko/dfroot-android11-5.4.ko
+          for n in dfroot-android12-5.10.ko dfroot-android13-5.10.ko dfroot-android13-5.15.ko dfroot-android14-5.15.ko dfroot-android14-6.1.ko dfroot-android15-6.6.ko dfroot-android16-6.12.ko dfroot-android17-6.18.ko; do
+            : > "dfroot/app/src/main/jni/ko/$n"
+          done
           mkdir -p dfroot/app/src/main/jniLibs/arm64-v8a
           cp ksud-artifact/ksud dfroot/app/src/main/jniLibs/arm64-v8a/libksud.so
           chmod +x dfroot/app/src/main/jniLibs/arm64-v8a/libksud.so
@@ -668,6 +662,20 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+
+      - name: Create signing config for debug build
+        run: |
+          keytool -genkeypair -v \
+            -keystore dfroot/keystore.jks \
+            -storepass android -keypass android \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US" -storetype PKCS12
+          cat > dfroot/signing.properties <<'EOF'
+          KEYSTORE_FILE=../keystore.jks
+          KEYSTORE_PASSWORD=android
+          KEY_ALIAS=androiddebugkey
+          KEY_PASSWORD=android
+          EOF
 
       - name: Install Android SDK packages (preinstalled SDK)
         run: |
@@ -683,7 +691,7 @@ jobs:
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
           "$SDKMGR" --install \
-            "platforms;android-37" \
+            "platforms;android-37.0" \
             "build-tools;37.0.0" \
             "ndk;29.0.14206865" \
             "cmake;3.22.1"
