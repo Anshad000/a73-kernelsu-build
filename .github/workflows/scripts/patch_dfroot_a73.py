@@ -140,6 +140,87 @@ def patch_exp_c(path: pathlib.Path) -> None:
         row_anchor + "        {11, 5, 4, dfroot_ko_11_5_4_start, dfroot_ko_11_5_4_end},\n",
         "android12-5.10 table row",
     )
+
+    # Pick a vendor library that is big enough to hold the 5.4 module.
+    # On the A73, libstagefrighthw.so is only 0x5e80 bytes, so patching
+    # 208416 bytes into it fails at EOF.
+    if "min_size = 220 * 1024" not in text:
+        text = replace_once(
+            path, text,
+            '#include <arpa/inet.h>\n',
+            '#include <arpa/inet.h>\n#include <dirent.h>\n',
+            "dirent include",
+        )
+        start = text.find("static const char *detect_ko_target(void) {")
+        end = text.find("static int hex_to_bytes(", start)
+        if start < 0 or end < 0:
+            raise SystemExit(f"{path}: detect_ko_target anchors not found")
+        new_func = (
+            "static const char *detect_ko_target(void) {\n"
+            "    static char selected[256];\n"
+            "    static const char *const candidates[] = {\n"
+            "        \"/vendor/lib64/libbinderdebug.so\",\n"
+            "        \"/vendor/lib64/libstagefright_aidl_bufferpool2.so\",\n"
+            "        \"/vendor/lib64/libstagefright_foundation.so\",\n"
+            "        \"/vendor/lib64/libcodec2.so\",\n"
+            "        \"/vendor/lib64/libvulkan.so\",\n"
+            "        \"/vendor/lib64/egl/libGLESv2.so\",\n"
+            "        \"/vendor/lib64/libGLESv2.so\",\n"
+            "        \"/vendor/lib64/libstagefrighthw.so\",\n"
+            "    };\n"
+            "    const off_t min_size = 220 * 1024;\n"
+            "    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {\n"
+            "        struct stat st;\n"
+            "        if (stat(candidates[i], &st) == 0 && S_ISREG(st.st_mode) &&\n"
+            "            st.st_size >= min_size) {\n"
+            "            strncpy(selected, candidates[i], sizeof(selected) - 1);\n"
+            "            return selected;\n"
+            "        }\n"
+            "    }\n"
+            "    static const char *const dirs[] = {\n"
+            "        \"/vendor/lib64\", \"/vendor/lib64/egl\", \"/vendor/lib64/hw\",\n"
+            "    };\n"
+            "    for (size_t d = 0; d < sizeof(dirs) / sizeof(dirs[0]); d++) {\n"
+            "        DIR *dir = opendir(dirs[d]);\n"
+            "        if (!dir)\n"
+            "            continue;\n"
+            "        struct dirent *de;\n"
+            "        while ((de = readdir(dir)) != NULL) {\n"
+            "            if (de->d_name[0] == '.')\n"
+            "                continue;\n"
+            "            char path2[256];\n"
+            "            snprintf(path2, sizeof(path2), \"%s/%s\", dirs[d], de->d_name);\n"
+            "            struct stat st;\n"
+            "            if (stat(path2, &st) != 0 || !S_ISREG(st.st_mode))\n"
+            "                continue;\n"
+            "            if (st.st_size < min_size || st.st_size > 4 * 1024 * 1024)\n"
+            "                continue;\n"
+            "            closedir(dir);\n"
+            "            strncpy(selected, path2, sizeof(selected) - 1);\n"
+            "            return selected;\n"
+            "        }\n"
+            "        closedir(dir);\n"
+            "    }\n"
+            "    return candidates[0];\n"
+            "}\n\n"
+        )
+        text = text[:start] + new_func + text[end:]
+        text = replace_once(
+            path, text,
+            '    size_t len;\n    char *buf = pad16(ko->start, (size_t)(ko->end - ko->start), &len);\n'
+            '    if (!buf) { printf("patch: %s - pad16 alloc failed\\n", libcxx_ko_target); return -1; }\n'
+            '    printf("patch: %s <- dfroot.ko (%zu bytes)\\n", libcxx_ko_target, len);\n',
+            '    size_t len;\n    char *buf = pad16(ko->start, (size_t)(ko->end - ko->start), &len);\n'
+            '    if (!buf) { printf("patch: %s - pad16 alloc failed\\n", libcxx_ko_target); return -1; }\n'
+            '    struct stat tst;\n'
+            '    if (stat(libcxx_ko_target, &tst) != 0 || tst.st_size < (off_t)len) {\n'
+            '        printf("patch: target %s is too small or missing\\n", libcxx_ko_target);\n'
+            '        free(buf);\n'
+            '        return -1;\n'
+            '    }\n'
+            '    printf("patch: %s <- dfroot.ko (%zu bytes)\\n", libcxx_ko_target, len);\n',
+            "target size check",
+        )
     path.write_text(text)
 
 
