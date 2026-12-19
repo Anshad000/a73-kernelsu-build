@@ -72,6 +72,7 @@ jobs:
               syms.append(cstr(b, strtab[4] + st_name))
 
           hits = []
+          targets = {"kobject_del", "setenforce"}
           for si, sh in enumerate(secs):
               if sh[1] != 4 or sh[6] != symtab_idx or sh[7] >= len(secs):
                   continue
@@ -81,25 +82,27 @@ jobs:
                   r_offset, r_info, _ = struct.unpack_from("<QQq", b, sh[4] + j * ent)
                   sym_index = r_info >> 32
                   reloc_type = r_info & 0xFFFFFFFF
-                  if sym_index >= len(syms) or syms[sym_index] != "kobject_del":
+                  if sym_index >= len(syms) or syms[sym_index] not in targets:
                       continue
                   if reloc_type != 283:
                       continue
                   foff = target[4] + r_offset
                   insn = struct.unpack_from("<I", b, foff)[0]
-                  hits.append((foff, insn))
+                  hits.append((syms[sym_index], foff, insn))
 
-          if not hits:
-              raise SystemExit("kobject_del CALL26 relocation not found")
+          found = {name for name, _, _ in hits}
+          missing = targets - found
+          if missing:
+              raise SystemExit(f"CALL26 relocation not found for: {sorted(missing)}")
 
-          for foff, insn in hits:
+          for name, foff, insn in hits:
               if (insn & 0xFC000000) != 0x94000000:
                   raise SystemExit(f"unexpected instruction at {foff:#x}: {insn:#010x}")
               struct.pack_into("<I", b, foff, 0xD503201F)  # NOP
-              print(f"patched kobject_del call at file offset {foff:#x}")
+              print(f"patched {name} call at file offset {foff:#x}")
 
           p.write_bytes(b)
-          print("kobject_del calls patched:", len(hits))
+          print("calls patched:", {name: sum(1 for h in hits if h[0] == name) for name in sorted(found)})
           PY
 
       - name: Prepare patched KernelSU v3.2.5 with embedded 5.4 module
