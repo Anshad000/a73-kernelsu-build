@@ -718,6 +718,48 @@ def patch_gradle(path: pathlib.Path) -> None:
     path.write_text(text)
 
 
+def patch_gradle_repos(path: pathlib.Path) -> None:
+    text = path.read_text()
+    if "maven.aliyun.com" in text:
+        print(f"{path}: mirror already patched")
+        return
+    old = """pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+    }
+}"""
+    new = """pluginManagement {
+    repositories {
+        google()
+        maven { url = uri("https://maven.aliyun.com/repository/public") }
+        maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
+        maven { url = uri("https://repo1.maven.org/maven2") }
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        maven { url = uri("https://maven.aliyun.com/repository/public") }
+        maven { url = uri("https://repo1.maven.org/maven2") }
+        mavenCentral()
+    }
+}"""
+    text = replace_once(path, text, old, new, "Gradle Maven mirrors")
+    path.write_text(text)
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         raise SystemExit("usage: patch_dfroot_a73.py <DFRoot-source-root>")
@@ -734,6 +776,7 @@ def main() -> None:
         root / "app" / "src" / "main" / "java" / "df" / "root" / "ExploitRunner.java"
     )
     patch_gradle(root / "app" / "build.gradle.kts")
+    patch_gradle_repos(root / "settings.gradle.kts")
 
 
 if __name__ == "__main__":
