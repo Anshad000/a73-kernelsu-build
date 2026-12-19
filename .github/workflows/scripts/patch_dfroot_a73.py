@@ -112,8 +112,124 @@ def patch_dfroot_c(path: pathlib.Path) -> None:
     if end < 0:
         raise SystemExit(f"{path}: could not find original selinux_state check")
     end += len(marker)
-    path.write_text(text[:start] + NEW_SELINUX_BLOCK + text[end:])
-    print(f"{path}: patched 5.4 selinux_enforcing fallback")
+    text = text[:start] + NEW_SELINUX_BLOCK + text[end:]
+
+    # Diagnostic module parameters (readable from /sys/module/dfroot/parameters/*).
+    text = replace_once(
+        path, text,
+        "#include <linux/module.h>\n",
+        "#include <linux/module.h>\n#include <linux/moduleparam.h>\n",
+        "moduleparam include",
+    )
+    text = replace_once(
+        path, text,
+        "static insn_patch_t insn_patch_text;\n",
+        "static insn_patch_t insn_patch_text;\n"
+        "\n"
+        "static int dfroot_stage = 0;\n"
+        "static int dfroot_umh_ret = 0;\n"
+        "static int dfroot_patch_fail = 0;\n"
+        "module_param(dfroot_stage, int, 0444);\n"
+        "module_param(dfroot_umh_ret, int, 0444);\n"
+        "module_param(dfroot_patch_fail, int, 0444);\n",
+        "module params",
+    )
+    text = replace_once(
+        path, text,
+        '    if (insn_patch_text(addrs, insns, 3))\n'
+        '        pr_warn("dfroot: patch failed at %px\\n", fn);\n',
+        '    if (insn_patch_text(addrs, insns, 3)) {\n'
+        '        pr_warn("dfroot: patch failed at %px\\n", fn);\n'
+        '        dfroot_patch_fail++;\n'
+        '    }\n',
+        "patch_fail counter",
+    )
+
+    # Keep the module loaded on error paths so the stage parameter survives.
+    text = text.replace("        return -EINVAL;\n", "        return 0;\n")
+    text = text.replace("    return -ENODEV;\n", "    return 0;\n")
+
+    text = replace_once(
+        path, text,
+        "    int ret;\n\n    // UMH command to run\n",
+        "    int ret;\n\n    dfroot_stage = 1;\n\n    // UMH command to run\n",
+        "stage 1",
+    )
+    text = replace_once(
+        path, text,
+        "    get_addr = (kallsyms_lookup_name_t)kln_kp.addr;\n"
+        "    unregister_kprobe(&kln_kp);\n",
+        "    get_addr = (kallsyms_lookup_name_t)kln_kp.addr;\n"
+        "    unregister_kprobe(&kln_kp);\n"
+        "    dfroot_stage = 2;\n",
+        "stage 2",
+    )
+    text = replace_once(
+        path, text,
+        "    if (!insn_patch_text) {\n"
+        "        pr_err(\"dfroot: aarch64_insn_patch_text not found\\n\");\n"
+        "        return 0;\n"
+        "    }\n",
+        "    if (!insn_patch_text) {\n"
+        "        pr_err(\"dfroot: aarch64_insn_patch_text not found\\n\");\n"
+        "        return 0;\n"
+        "    }\n"
+        "    dfroot_stage = 3;\n",
+        "stage 3",
+    )
+    text = replace_once(
+        path, text,
+        "    // Disable SELinux.\n",
+        "    dfroot_stage = 4;\n\n    // Disable SELinux.\n",
+        "stage 4",
+    )
+    text = replace_once(
+        path, text,
+        "    // Oppo/OnePlus\n",
+        "    dfroot_stage = 5;\n\n    // Oppo/OnePlus\n",
+        "stage 5",
+    )
+    text = replace_once(
+        path, text,
+        "    // Run UMH command\n",
+        "    dfroot_stage = 6;\n\n    // Run UMH command\n",
+        "stage 6",
+    )
+    text = replace_once(
+        path, text,
+        '    // bypass CONFIG_STATIC_USERMODEHELPER_PATH="" overriding path to ""\n',
+        '    dfroot_stage = 7;\n\n'
+        '    // bypass CONFIG_STATIC_USERMODEHELPER_PATH="" overriding path to ""\n',
+        "stage 7",
+    )
+    text = replace_once(
+        path, text,
+        "    ret = umh_exec(info, UMH_WAIT_EXEC);\n"
+        "    pr_info(\"dfroot: umh_exec returned %d\\n\", ret);\n",
+        "    ret = umh_exec(info, UMH_WAIT_EXEC);\n"
+        "    dfroot_umh_ret = ret;\n"
+        "    dfroot_stage = 8;\n"
+        "    pr_info(\"dfroot: umh_exec returned %d\\n\", ret);\n",
+        "stage 8",
+    )
+    text = replace_once(
+        path, text,
+        "    dfroot_stage = 8;\n"
+        "    pr_info(\"dfroot: umh_exec returned %d\\n\", ret);\n"
+        "    \n"
+        "    /* intentionally fail init to unload immediately; avoids triggering\n"
+        "     * mrdump module-loaded callbacks on MTK devices */\n"
+        "    return 0;\n",
+        "    dfroot_stage = 8;\n"
+        "    pr_info(\"dfroot: umh_exec returned %d\\n\", ret);\n"
+        "    \n"
+        "    /* keep the module loaded so stage/umh_ret are readable for diagnostics */\n"
+        "    dfroot_stage = 9;\n"
+        "    return 0;\n",
+        "stage 9",
+    )
+    path.write_text(text)
+    print(f"{path}: patched 5.4 selinux + diagnostics")
 
 
 def patch_exp_c(path: pathlib.Path) -> None:
