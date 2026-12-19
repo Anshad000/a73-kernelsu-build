@@ -147,14 +147,11 @@ def patch_exp_c(path: pathlib.Path) -> None:
         out = []
         inserted = False
         extra = [
-            '        { "/dev/dfmod_zero",   "finit_module returned 0",                     -1 },\n',
-            '        { "/dev/dfmod_ok",     "finit_module returned -ENODEV (dfroot init ran)", -1 },\n',
-            '        { "/dev/dfmod_eperm",  "finit_module failed: EPERM",                    -1 },\n',
-            '        { "/dev/dfmod_eacces", "finit_module failed: EACCES",                   -1 },\n',
-            '        { "/dev/dfmod_einval", "finit_module failed: EINVAL",                   -1 },\n',
-            '        { "/dev/dfmod_enoexec", "finit_module failed: ENOEXEC",                 -1 },\n',
-            '        { "/dev/dfmod_other",  "finit_module failed: other errno",              -1 },\n',
-            '        { "/dev/dfmod_openfail", "finit_module open failed",                    -1 },\n',
+            '        { "/dev/dfmod_ok", "finit_module ok / dfroot init ran", -1 },\n',
+            '        { "/dev/dfmod_selinux", "finit_module failed: EPERM/EACCES", -1 },\n',
+            '        { "/dev/dfmod_invalid", "finit_module failed: EINVAL/ENOEXEC", -1 },\n',
+            '        { "/dev/dfmod_other", "finit_module failed: other errno", -1 },\n',
+            '        { "/dev/dfmod_openfail", "finit_module open failed", -1 },\n',
         ]
         for ln in lines:
             out.append(ln)
@@ -288,46 +285,59 @@ def patch_libcxx_asm(path: pathlib.Path) -> None:
         "    mov     x8, #SYS_finit_module",
         "    svc     0",
         "",
-        "    cbz     w0, dfmod_mark_zero",
+        "    adr     x1, dfmod_other_str",
+        "    cbz     w0, dfmod_mk_ok",
         "    cmn     w0, #19",
-        "    b.eq    dfmod_mark_ok",
+        "    b.eq    dfmod_mk_ok",
         "    cmn     w0, #1",
-        "    b.eq    dfmod_mark_eperm",
+        "    b.eq    dfmod_mk_selinux",
         "    cmn     w0, #13",
-        "    b.eq    dfmod_mark_eacces",
+        "    b.eq    dfmod_mk_selinux",
         "    cmn     w0, #22",
-        "    b.eq    dfmod_mark_einval",
+        "    b.eq    dfmod_mk_invalid",
         "    cmn     w0, #8",
-        "    b.eq    dfmod_mark_enoexec",
-        "    b       dfmod_mark_other",
-        "",
-        "dfmod_mark_zero:",
-        "    create_mark dfmod_zero",
-        "    b       myexit",
-        "dfmod_mark_ok:",
-        "    create_mark dfmod_ok",
-        "    b       myexit",
-        "dfmod_mark_eperm:",
-        "    create_mark dfmod_eperm",
-        "    b       myexit",
-        "dfmod_mark_eacces:",
-        "    create_mark dfmod_eacces",
-        "    b       myexit",
-        "dfmod_mark_einval:",
-        "    create_mark dfmod_einval",
-        "    b       myexit",
-        "dfmod_mark_enoexec:",
-        "    create_mark dfmod_enoexec",
-        "    b       myexit",
-        "dfmod_mark_other:",
-        "    create_mark dfmod_other",
-        "    b       myexit",
+        "    b.eq    dfmod_mk_invalid",
+        "    b       dfmod_mk_create",
+        "dfmod_mk_ok:",
+        "    adr     x1, dfmod_ok_str",
+        "    b       dfmod_mk_create",
+        "dfmod_mk_selinux:",
+        "    adr     x1, dfmod_selinux_str",
+        "    b       dfmod_mk_create",
+        "dfmod_mk_invalid:",
+        "    adr     x1, dfmod_invalid_str",
+        "    b       dfmod_mk_create",
         "dfmod_open_fail:",
-        "    create_mark dfmod_openfail",
+        "    adr     x1, dfmod_openfail_str",
+        "dfmod_mk_create:",
+        "    mov     x0, -100",
+        "    movl    x2, (O_CREAT|O_EXCL|O_CLOEXEC)",
+        "    mov     x3, xzr",
+        "    mov     x8, #SYS_openat",
+        "    svc     0",
         "    b       myexit",
         "",
     ])
     text = text[:start] + new_block + text[end:]
+
+    old_data = (
+        "mutex_file:\n"
+        "    .asciz \"/dev/df\"\n"
+        "selinux_ctx:\n"
+        "    .asciz \"u:r:vendor_modprobe:s0\"\n"
+        "selinux_ctx_end:\n"
+        "attr_exec:\n"
+        "    .asciz \"/proc/self/attr/exec\"\n"
+        "exe_path:\n"
+        "    .asciz \"/vendor/bin/insmod\"\n"
+        "ko_target:\n"
+    )
+    new_data_head = (
+        "mutex_file:\n"
+        "    .asciz \"/dev/df\"\n"
+        "ko_target:\n"
+    )
+    text = replace_once(path, text, old_data, new_data_head, "drop unused strings")
 
     data_anchor = (
         "libcxx_ko_target_off:\n"
@@ -343,21 +353,15 @@ def patch_libcxx_asm(path: pathlib.Path) -> None:
         "\n"
         "empty_str:\n"
         "    .asciz \"\"\n"
-        "dfmod_zero:\n"
-        "    .asciz \"/dev/dfmod_zero\"\n"
-        "dfmod_ok:\n"
+        "dfmod_ok_str:\n"
         "    .asciz \"/dev/dfmod_ok\"\n"
-        "dfmod_eperm:\n"
-        "    .asciz \"/dev/dfmod_eperm\"\n"
-        "dfmod_eacces:\n"
-        "    .asciz \"/dev/dfmod_eacces\"\n"
-        "dfmod_einval:\n"
-        "    .asciz \"/dev/dfmod_einval\"\n"
-        "dfmod_enoexec:\n"
-        "    .asciz \"/dev/dfmod_enoexec\"\n"
-        "dfmod_other:\n"
+        "dfmod_selinux_str:\n"
+        "    .asciz \"/dev/dfmod_selinux\"\n"
+        "dfmod_invalid_str:\n"
+        "    .asciz \"/dev/dfmod_invalid\"\n"
+        "dfmod_other_str:\n"
         "    .asciz \"/dev/dfmod_other\"\n"
-        "dfmod_openfail:\n"
+        "dfmod_openfail_str:\n"
         "    .asciz \"/dev/dfmod_openfail\"\n"
         "\n"
         "    .align 4\n"
