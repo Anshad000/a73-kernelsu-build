@@ -39,6 +39,23 @@ jobs:
           path: kernel
           fetch-depth: 1
 
+      - name: Cache kernel build output
+        uses: actions/cache@v4
+        with:
+          path: kernel/out
+          key: a73-kernel-out-v1-${{ hashFiles('kernel/Makefile', 'kernel/arch/arm64/configs/vendor/a73xq_eur_open_defconfig') }}-${{ env.CLANG_COMMIT }}
+          restore-keys: |
+            a73-kernel-out-v1-
+
+      - name: Refresh cached kernel output timestamps
+        run: |
+          if [ -d kernel/out ]; then
+            find kernel/out -type f -exec touch {} +
+            echo "cached kernel/out restored and timestamps refreshed"
+          else
+            echo "no cached kernel/out"
+          fi
+
       - name: Clone DFRoot v4.7 and patched KernelSU v3.2.5
         run: |
           git clone --depth 1 --branch v4.7 https://github.com/diabl0w/DFRoot.git dfroot
@@ -525,18 +542,44 @@ jobs:
               s = mark_after(s, "        ksu_file_wrapper_init();\n", "20 after file_wrapper_init\\n")
               s = mark_after(s, "        track_throne(false);\n", "21 after track_throne\\n")
               s = mark_after(s, "            setenforce(true);\n", "22 after setenforce\\n")
+              old_enf = "        if (!getenforce()) {\n"
+              new_enf = "        if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0) && !getenforce()) {\n"
+              if old_enf not in s:
+                  raise SystemExit("late-load getenforce anchor missing")
+              s = s.replace(old_enf, new_enf, 1)
+              print("5.4: setenforce skipped in late-load init")
               end_anchor = "    return 0;\n}\n\nvoid __exit kernelsu_exit(void)"
               if end_anchor not in s:
                   raise SystemExit("kernelsu_init end anchor missing")
               end_new = (
-                  "    ksu_stage_mark(\"99 init done\\n\");\n"
+                  "    ksu_stage_mark(\"98 before final close\\n\");\n"
                   "    if (!IS_ERR_OR_NULL(ksu_stage_file)) {\n"
                   "        filp_close(ksu_stage_file, NULL);\n"
                   "        ksu_stage_file = NULL;\n"
                   "    }\n"
+                  "    ksu_stage_mark(\"99 init done\\n\");\n"
                   "    return 0;\n}\n\nvoid __exit kernelsu_exit(void)"
               )
               s = s.replace(end_anchor, end_new, 1)
+              old_kobj = (
+                  "#ifdef MODULE\n"
+                  "#ifndef CONFIG_KSU_DEBUG\n"
+                  "    kobject_del(&THIS_MODULE->mkobj.kobj);\n"
+                  "#endif\n"
+                  "#endif\n"
+              )
+              if old_kobj in s:
+                  s = s.replace(old_kobj, "/* 5.4: keep module kobject so post-init uevent is safe */\n", 1)
+                  print("kobject_del skipped for 5.4")
+              elif "kobject_del(&THIS_MODULE->mkobj.kobj)" in s:
+                  s = s.replace(
+                      "    kobject_del(&THIS_MODULE->mkobj.kobj);\n",
+                      "    /* 5.4: keep module kobject */\n",
+                      1,
+                  )
+                  print("kobject_del skipped for 5.4")
+              else:
+                  print("kobject_del block not found; leaving as is")
               initc.write_text(s)
               print("kernelsu init stage markers applied")
 
@@ -643,12 +686,16 @@ jobs:
         run: |
           export PATH="$HOME/make43/bin:$GITHUB_WORKSPACE/toolchain/bin:$PATH"
           make --version | head -n 1
-          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
-            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
-            vendor/a73xq_eur_open_defconfig
-          ./scripts/config --file out/.config -d LOCALVERSION_AUTO
-          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
-            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          if [ -f out/.config ]; then
+            echo "using cached kernel out/.config"
+          else
+            make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+              CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+              vendor/a73xq_eur_open_defconfig
+            ./scripts/config --file out/.config -d LOCALVERSION_AUTO
+            make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+              CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          fi
 
       - name: Build kernel
         working-directory: kernel
