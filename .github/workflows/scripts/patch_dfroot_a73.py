@@ -205,23 +205,23 @@ def patch_dfroot_c(path: pathlib.Path) -> None:
     text = replace_once(
         path, text,
         "    ret = umh_exec(info, UMH_WAIT_EXEC);\n"
-        "    pr_info(\"dfroot: umh_exec returned %d\\n\", ret);\n",
+        "    pr_info(\"dfroot: usermodehelper_exec returned %d\\n\", ret);\n",
         "    ret = umh_exec(info, UMH_WAIT_EXEC);\n"
         "    dfroot_umh_ret = ret;\n"
         "    dfroot_stage = 8;\n"
-        "    pr_info(\"dfroot: umh_exec returned %d\\n\", ret);\n",
+        "    pr_info(\"dfroot: usermodehelper_exec returned %d\\n\", ret);\n",
         "stage 8",
     )
     text = replace_once(
         path, text,
         "    dfroot_stage = 8;\n"
-        "    pr_info(\"dfroot: umh_exec returned %d\\n\", ret);\n"
+        "    pr_info(\"dfroot: usermodehelper_exec returned %d\\n\", ret);\n"
         "    \n"
         "    /* intentionally fail init to unload immediately; avoids triggering\n"
         "     * mrdump module-loaded callbacks on MTK devices */\n"
         "    return 0;\n",
         "    dfroot_stage = 8;\n"
-        "    pr_info(\"dfroot: umh_exec returned %d\\n\", ret);\n"
+        "    pr_info(\"dfroot: usermodehelper_exec returned %d\\n\", ret);\n"
         "    \n"
         "    /* keep the module loaded so stage/umh_ret are readable for diagnostics */\n"
         "    dfroot_stage = 9;\n"
