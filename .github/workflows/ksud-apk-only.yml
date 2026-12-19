@@ -1,4 +1,4 @@
-name: Build DFRoot APK only (reuse LKM and ksud)
+name: Build DFRoot APK (fast ksud+apk)
 
 on:
   workflow_dispatch:
@@ -6,18 +6,21 @@ on:
       lkm_run_id:
         description: "Run ID that contains the a73-5.4-lkms artifact"
         required: true
-        default: "50436982454"
+        default: "50500580079"
       ksud_run_id:
-        description: "Run ID that contains the ksud-a73-5.4 artifact"
-        required: true
-        default: "50441206794"
+        description: "Unused (kept for compatibility)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
   actions: read
 
+env:
+  RMPATCH_URL: "https://raw.githubusercontent.com/BuSung-dev/Root-My-Galaxy-Payloads/main/kernelsu/patches/KernelSU-v3.2.5-samsung-kdp-rkp-defex.patch"
+
 jobs:
-  apk:
+  ksud:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -32,13 +35,142 @@ jobs:
           run-id: ${{ inputs.lkm_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Download ksud artifact from previous run
+      - name: Binary-patch kernelsu.ko to skip kobject_del
+        run: |
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+
+          p = Path("artifacts/kernelsu-android11-5.4.ko")
+          b = bytearray(p.read_bytes())
+          if b[:4] != b"\x7fELF" or b[4] != 2:
+              raise SystemExit("not an ELF64 file")
+
+          e_shoff = struct.unpack_from("<Q", b, 0x28)[0]
+          e_shentsize = struct.unpack_from("<H", b, 0x3A)[0]
+          e_shnum = struct.unpack_from("<H", b, 0x3C)[0]
+          e_shstrndx = struct.unpack_from("<H", b, 0x3E)[0]
+          secs = [
+              struct.unpack_from("<IIQQQQIIQQ", b, e_shoff + i * e_shentsize)
+              for i in range(e_shnum)
+          ]
+
+          def cstr(buf, off):
+              end = buf.find(b"\0", off)
+              return bytes(buf[off:end]).decode("utf-8", "replace")
+
+          shstr = secs[e_shstrndx]
+          sec_names = [cstr(b, shstr[4] + sh[0]) for sh in secs]
+          symtab_idx = next(i for i, n in enumerate(sec_names) if n == ".symtab")
+          symtab = secs[symtab_idx]
+          strtab = secs[symtab[6]]
+          syms = []
+          ent = symtab[9] or 24
+          for i in range(symtab[5] // ent):
+              eoff = symtab[4] + i * ent
+              st_name = struct.unpack_from("<I", b, eoff)[0]
+              syms.append(cstr(b, strtab[4] + st_name))
+
+          hits = []
+          for si, sh in enumerate(secs):
+              if sh[1] != 4 or sh[6] != symtab_idx or sh[7] >= len(secs):
+                  continue
+              target = secs[sh[7]]
+              ent = sh[9] or 24
+              for j in range(sh[5] // ent):
+                  r_offset, r_info, _ = struct.unpack_from("<QQq", b, sh[4] + j * ent)
+                  sym_index = r_info >> 32
+                  reloc_type = r_info & 0xFFFFFFFF
+                  if sym_index >= len(syms) or syms[sym_index] != "kobject_del":
+                      continue
+                  if reloc_type != 283:
+                      continue
+                  foff = target[4] + r_offset
+                  insn = struct.unpack_from("<I", b, foff)[0]
+                  hits.append((foff, insn))
+
+          if not hits:
+              raise SystemExit("kobject_del CALL26 relocation not found")
+
+          for foff, insn in hits:
+              if (insn & 0xFC000000) != 0x94000000:
+                  raise SystemExit(f"unexpected instruction at {foff:#x}: {insn:#010x}")
+              struct.pack_into("<I", b, foff, 0xD503201F)  # NOP
+              print(f"patched kobject_del call at file offset {foff:#x}")
+
+          p.write_bytes(b)
+          print("kobject_del calls patched:", len(hits))
+          PY
+
+      - name: Prepare patched KernelSU v3.2.5 with embedded 5.4 module
+        run: |
+          test -f artifacts/kernelsu-android11-5.4.ko
+          git clone --branch v3.2.5 https://github.com/tiann/KernelSU.git kernelsu
+          curl -fsSL -o kernelsu-samsung.patch "$RMPATCH_URL"
+          (cd kernelsu && git apply ../kernelsu-samsung.patch)
+          mkdir -p kernelsu/userspace/ksud/bin/aarch64
+          cp artifacts/kernelsu-android11-5.4.ko \
+             kernelsu/userspace/ksud/bin/aarch64/android11-5.4_kernelsu.ko
+
+      - name: Install Rust with Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Setup preinstalled Android SDK and install NDK
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMGR="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | head -n 1)"
+          if [ -z "$SDKMGR" ]; then
+            echo "sdkmanager not found under $SDK_ROOT/cmdline-tools"
+            ls -la "$SDK_ROOT" /usr/local/lib/android/sdk 2>/dev/null || true
+            exit 1
+          fi
+          echo "sdkmanager: $SDKMGR"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+          "$SDKMGR" --install "ndk;29.0.14206865"
+
+      - name: Build ksud
+        working-directory: kernelsu
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          NDK="$SDK_ROOT/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64"
+          export PATH="$NDK/bin:$PATH"
+          export LIBCLANG_PATH="$NDK/lib"
+          export CC_aarch64_linux_android="$NDK/bin/aarch64-linux-android32-clang"
+          export AR_aarch64_linux_android="$NDK/bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK/bin/aarch64-linux-android32-clang"
+          cargo build --release --target aarch64-linux-android -p ksud
+
+      - name: Upload ksud
+        uses: actions/upload-artifact@v4
+        with:
+          name: ksud-a73-5.4
+          path: kernelsu/target/aarch64-linux-android/release/ksud
+
+  apk:
+    needs: ksud
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout workflow repo (scripts)
+        uses: actions/checkout@v4
+
+      - name: Download LKM artifact from previous run
+        uses: actions/download-artifact@v4
+        with:
+          name: a73-5.4-lkms
+          path: artifacts
+          run-id: ${{ inputs.lkm_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download ksud artifact
         uses: actions/download-artifact@v4
         with:
           name: ksud-a73-5.4
           path: ksud-artifact
-          run-id: ${{ inputs.ksud_run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Clone and patch DFRoot v4.7
         run: |
