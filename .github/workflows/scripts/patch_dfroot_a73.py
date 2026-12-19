@@ -390,6 +390,7 @@ def patch_exp_c(path: pathlib.Path) -> None:
             "static const char *detect_ko_target(void) {\n"
             "    static char selected[256];\n"
             "    static const char *const candidates[] = {\n"
+            "        \"/vendor/lib/modules/5.4-gki/nvt_36xxx.ko\",\n"
             "        \"/vendor/lib/modules/5.4-gki/pci-msm-drv.ko\",\n"
             "        \"/vendor/lib/modules/5.4-gki/mhi_bus.ko\",\n"
             "        \"/vendor/lib/modules/5.4-gki/icnss2.ko\",\n"
