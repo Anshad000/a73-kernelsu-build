@@ -370,16 +370,6 @@ jobs:
               "",
           ]))
 
-          pk = root / "manager" / "pkg_observer.c"
-          s = pk.read_text()
-          old = "    if (fsnotify_add_inode_mark(m, inode, 0)) {"
-          new = "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)\n    if (fsnotify_add_inode_mark(m, inode, 0)) {\n#else\n    if (fsnotify_add_inode_mark(m, g, inode, 0)) {\n#endif"
-          if old in s:
-              pk.write_text(s.replace(old, new, 1))
-              print("pkg_observer fsnotify_add_inode_mark patched")
-          elif new not in s:
-              raise SystemExit("pkg_observer add_inode_mark anchor missing")
-
           pm = root / "hook" / "arm64" / "patch_memory.c"
           s = pm.read_text()
           if "#include <linux/mm.h>" not in s:
