@@ -1,86 +1,23 @@
-name: Build ksud and DFRoot APK (reuse LKMs)
+name: Build DFRoot APK only (reuse LKM and ksud)
 
 on:
   workflow_dispatch:
     inputs:
-      source_run_id:
+      lkm_run_id:
         description: "Run ID that contains the a73-5.4-lkms artifact"
         required: true
         default: "50436982454"
+      ksud_run_id:
+        description: "Run ID that contains the ksud-a73-5.4 artifact"
+        required: true
+        default: "50441206794"
 
 permissions:
   contents: read
   actions: read
 
-env:
-  RMPATCH_URL: "https://raw.githubusercontent.com/BuSung-dev/Root-My-Galaxy-Payloads/main/kernelsu/patches/KernelSU-v3.2.5-samsung-kdp-rkp-defex.patch"
-
 jobs:
-  ksud:
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    steps:
-      - name: Checkout workflow repo (scripts)
-        uses: actions/checkout@v4
-
-      - name: Download LKM artifact from previous run
-        uses: actions/download-artifact@v4
-        with:
-          name: a73-5.4-lkms
-          path: artifacts
-          run-id: ${{ inputs.source_run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Prepare patched KernelSU v3.2.5 with embedded 5.4 module
-        run: |
-          test -f artifacts/kernelsu-android11-5.4.ko
-          git clone --branch v3.2.5 https://github.com/tiann/KernelSU.git kernelsu
-          curl -fsSL -o kernelsu-samsung.patch "$RMPATCH_URL"
-          (cd kernelsu && git apply ../kernelsu-samsung.patch)
-          mkdir -p kernelsu/userspace/ksud/bin/aarch64
-          cp artifacts/kernelsu-android11-5.4.ko \
-             kernelsu/userspace/ksud/bin/aarch64/android11-5.4_kernelsu.ko
-
-      - name: Install Rust with Android target
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
-
-      - name: Setup preinstalled Android SDK and install NDK
-        run: |
-          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
-          SDKMGR="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | head -n 1)"
-          if [ -z "$SDKMGR" ]; then
-            echo "sdkmanager not found under $SDK_ROOT/cmdline-tools"
-            ls -la "$SDK_ROOT" /usr/local/lib/android/sdk 2>/dev/null || true
-            exit 1
-          fi
-          echo "sdkmanager: $SDKMGR"
-          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
-          "$SDKMGR" --install "ndk;29.0.14206865"
-
-      - name: Build ksud
-        working-directory: kernelsu
-        run: |
-          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
-          NDK="$SDK_ROOT/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64"
-          export PATH="$NDK/bin:$PATH"
-          export LIBCLANG_PATH="$NDK/lib"
-          export CC_aarch64_linux_android="$NDK/bin/aarch64-linux-android32-clang"
-          export AR_aarch64_linux_android="$NDK/bin/llvm-ar"
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK/bin/aarch64-linux-android32-clang"
-          cargo build --release --target aarch64-linux-android -p ksud
-
-      - name: Upload ksud
-        uses: actions/upload-artifact@v4
-        with:
-          name: ksud-a73-5.4
-          path: kernelsu/target/aarch64-linux-android/release/ksud
-
   apk:
-    needs: ksud
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -92,14 +29,16 @@ jobs:
         with:
           name: a73-5.4-lkms
           path: artifacts
-          run-id: ${{ inputs.source_run_id }}
+          run-id: ${{ inputs.lkm_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Download ksud artifact
+      - name: Download ksud artifact from previous run
         uses: actions/download-artifact@v4
         with:
           name: ksud-a73-5.4
           path: ksud-artifact
+          run-id: ${{ inputs.ksud_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Clone and patch DFRoot v4.7
         run: |
@@ -110,6 +49,9 @@ jobs:
           python3 "$SCRIPT" dfroot
           mkdir -p dfroot/app/src/main/jni/ko
           cp artifacts/dfroot-android11-5.4.ko dfroot/app/src/main/jni/ko/dfroot-android11-5.4.ko
+          for n in dfroot-android12-5.10.ko dfroot-android13-5.10.ko dfroot-android13-5.15.ko dfroot-android14-5.15.ko dfroot-android14-6.1.ko dfroot-android15-6.6.ko dfroot-android16-6.12.ko dfroot-android17-6.18.ko; do
+            : > "dfroot/app/src/main/jni/ko/$n"
+          done
           mkdir -p dfroot/app/src/main/jniLibs/arm64-v8a
           cp ksud-artifact/ksud dfroot/app/src/main/jniLibs/arm64-v8a/libksud.so
           chmod +x dfroot/app/src/main/jniLibs/arm64-v8a/libksud.so
@@ -120,6 +62,20 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+
+      - name: Create signing config for debug build
+        run: |
+          keytool -genkeypair -v \
+            -keystore dfroot/keystore.jks \
+            -storepass android -keypass android \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US" -storetype PKCS12
+          cat > dfroot/signing.properties <<'EOF'
+          KEYSTORE_FILE=../keystore.jks
+          KEYSTORE_PASSWORD=android
+          KEY_ALIAS=androiddebugkey
+          KEY_PASSWORD=android
+          EOF
 
       - name: Install Android SDK packages (preinstalled SDK)
         run: |
