@@ -89,6 +89,102 @@ KSUD_STAGE_HELPER = """static int stage_ksud_for_late_load(void)
 """
 
 
+PROBE_C = """static void probe_module_versions(const char *path)
+{
+    uint8_t hdr[64];
+    uint64_t e_shoff, str_off, str_size, vers_off = 0, vers_size = 0;
+    uint16_t e_shentsize, e_shnum, e_shstrndx;
+    uint8_t *sh = NULL, *strtab = NULL, *vers = NULL;
+
+    if (read_vendor_content(0, hdr) != 0) {
+        printf("probe: read ELF header failed\\n");
+        return;
+    }
+    if (hdr[0] != 0x7f || hdr[1] != 'E' || hdr[2] != 'L' || hdr[3] != 'F') {
+        printf("probe: not ELF\\n");
+        return;
+    }
+    memcpy(&e_shoff, hdr + 0x28, 8);
+    memcpy(&e_shentsize, hdr + 0x3a, 2);
+    memcpy(&e_shnum, hdr + 0x3c, 2);
+    memcpy(&e_shstrndx, hdr + 0x3e, 2);
+    printf("probe: ELF shoff=%llu shentsize=%u shnum=%u shstrndx=%u\\n",
+           (unsigned long long)e_shoff, e_shentsize, e_shnum, e_shstrndx);
+    if (e_shentsize != 64 || e_shnum > 128 || e_shstrndx >= e_shnum)
+        return;
+
+    size_t shsz = (size_t)e_shnum * 64;
+    sh = calloc(1, shsz);
+    if (!sh)
+        return;
+    for (size_t off = 0; off < shsz; off += 16) {
+        uint8_t tmp[16];
+        if (read_vendor_content((off_t)(e_shoff + off), tmp) != 0) {
+            printf("probe: shdr read failed at %zu\\n", off);
+            goto out;
+        }
+        memcpy(sh + off, tmp, shsz - off < 16 ? shsz - off : 16);
+    }
+
+    memcpy(&str_off, sh + (size_t)e_shstrndx * 64 + 24, 8);
+    memcpy(&str_size, sh + (size_t)e_shstrndx * 64 + 32, 8);
+    if (str_size == 0 || str_size > 65536) {
+        printf("probe: bad shstrtab size %llu\\n", (unsigned long long)str_size);
+        goto out;
+    }
+    strtab = calloc(1, (size_t)str_size + 1);
+    if (!strtab)
+        goto out;
+    for (size_t off = 0; off < str_size; off += 16) {
+        uint8_t tmp[16];
+        if (read_vendor_content((off_t)(str_off + off), tmp) != 0) {
+            printf("probe: strtab read failed at %zu\\n", off);
+            goto out;
+        }
+        memcpy(strtab + off, tmp, str_size - off < 16 ? str_size - off : 16);
+    }
+
+    for (unsigned i = 0; i < e_shnum; i++) {
+        uint32_t nameoff;
+        memcpy(&nameoff, sh + (size_t)i * 64, 4);
+        if (nameoff < str_size && strcmp((char *)strtab + nameoff, "__versions") == 0) {
+            memcpy(&vers_off, sh + (size_t)i * 64 + 24, 8);
+            memcpy(&vers_size, sh + (size_t)i * 64 + 32, 8);
+            break;
+        }
+    }
+    if (vers_size == 0 || vers_size > 16384) {
+        printf("probe: __versions not found or too large (%llu)\\n", (unsigned long long)vers_size);
+        goto out;
+    }
+    printf("probe: __versions off=%llu size=%llu\\n",
+           (unsigned long long)vers_off, (unsigned long long)vers_size);
+    vers = calloc(1, (size_t)vers_size);
+    if (!vers)
+        goto out;
+    for (size_t off = 0; off < vers_size; off += 16) {
+        uint8_t tmp[16];
+        if (read_vendor_content((off_t)(vers_off + off), tmp) != 0) {
+            printf("probe: versions read failed at %zu\\n", off);
+            goto out;
+        }
+        memcpy(vers + off, tmp, vers_size - off < 16 ? vers_size - off : 16);
+    }
+    for (size_t off = 0; off + 64 <= vers_size; off += 64) {
+        char *name = (char *)vers + off + 8;
+        if (strncmp(name, "module_layout", 55) == 0) {
+            uint64_t crc;
+            memcpy(&crc, vers + off, 8);
+            printf("probe: STOCK module_layout crc=0x%016llx\\n",
+                   (unsigned long long)crc);
+        }
+    }
+out:
+    free(vers); free(strtab); free(sh);
+}
+"""
+
+
 def replace_once(path: pathlib.Path, text: str, old: str, new: str, label: str) -> str:
     if new in text:
         print(f"{path}: {label}: already patched")
@@ -353,6 +449,20 @@ def patch_exp_c(path: pathlib.Path) -> None:
             '    }\n'
             '    printf("patch: %s <- dfroot.ko (%zu bytes)\\n", libcxx_ko_target, len);\n',
             "target size check",
+        )
+
+    if "probe: STOCK module_layout" not in text:
+        probe_anchor = "static int patch_ko(void) {\n"
+        text = replace_once(
+            path, text, probe_anchor,
+            PROBE_C + "\n" + probe_anchor,
+            "module version probe",
+        )
+        exploit_anchor = "    if (patch_helper()) goto done;\n"
+        text = replace_once(
+            path, text, exploit_anchor,
+            exploit_anchor + "    probe_module_versions(libcxx_ko_target);\n",
+            "module probe call",
         )
     path.write_text(text)
 
