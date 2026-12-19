@@ -18,25 +18,26 @@ import pathlib
 import sys
 
 NEW_SELINUX_BLOCK = """    // Disable SELinux.
-    // 5.7+ has struct selinux_state with the enforcing bool first;
-    // 5.4 and older have a plain int selinux_enforcing.
+    // Samsung 5.4's struct selinux_state starts with 'disabled', while
+    // enforcement is controlled by the global selinux_enforcing int.
+    int *selinux_enforcing = (int *)get_addr("selinux_enforcing");
+    if (selinux_enforcing) {
+        WRITE_ONCE(*selinux_enforcing, 0);
+        pr_info("dfroot: selinux_enforcing cleared\\n");
+    }
+
     selinux_state = (bool *)get_addr("selinux_state");
     if (selinux_state) {
         WRITE_ONCE(*selinux_state, false);
-        pr_info("dfroot: selinux_state permissive\\n");
-    } else {
-        int *selinux_enforcing = (int *)get_addr("selinux_enforcing");
-        if (selinux_enforcing) {
-            WRITE_ONCE(*selinux_enforcing, 0);
-            pr_info("dfroot: selinux_enforcing permissive\\n");
-        } else {
-            pr_warn("dfroot: selinux state symbol not found, patching avc checks\\n");
+        if (selinux_state[1]) {
+            selinux_state[1] = false;
         }
+        pr_info("dfroot: selinux_state cleared\\n");
     }
 
-    // Patch the SELinux checks themselves if the state write was a no-op
-    // (CONFIG_SECURITY_SELINUX_DEVELOP=n) or if no state symbol existed.
-    if (!selinux_state || READ_ONCE(*selinux_state)) {
+    // Patch the SELinux checks themselves if the enforcement write was a
+    // no-op (CONFIG_SECURITY_SELINUX_DEVELOP=n / RKP) or the symbol is absent.
+    if (!selinux_enforcing || READ_ONCE(*selinux_enforcing)) {
 """
 
 KO_INCBIN = (
