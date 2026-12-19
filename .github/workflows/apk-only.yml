@@ -1,0 +1,107 @@
+name: Build DFRoot APK only (reuse LKM and ksud)
+
+on:
+  workflow_dispatch:
+    inputs:
+      lkm_run_id:
+        description: "Run ID that contains the a73-5.4-lkms artifact"
+        required: true
+        default: "50436982454"
+      ksud_run_id:
+        description: "Run ID that contains the ksud-a73-5.4 artifact"
+        required: true
+        default: "50441206794"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout workflow repo (scripts)
+        uses: actions/checkout@v4
+
+      - name: Download LKM artifact from previous run
+        uses: actions/download-artifact@v4
+        with:
+          name: a73-5.4-lkms
+          path: artifacts
+          run-id: ${{ inputs.lkm_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download ksud artifact from previous run
+        uses: actions/download-artifact@v4
+        with:
+          name: ksud-a73-5.4
+          path: ksud-artifact
+          run-id: ${{ inputs.ksud_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Clone and patch DFRoot v4.7
+        run: |
+          git clone --depth 1 --branch v4.7 https://github.com/diabl0w/DFRoot.git dfroot
+          SCRIPT="$(find "$GITHUB_WORKSPACE" -maxdepth 6 -name patch_dfroot_a73.py -print -quit)"
+          test -n "$SCRIPT"
+          echo "Using $SCRIPT"
+          python3 "$SCRIPT" dfroot
+          mkdir -p dfroot/app/src/main/jni/ko
+          cp artifacts/dfroot-android11-5.4.ko dfroot/app/src/main/jni/ko/dfroot-android11-5.4.ko
+          mkdir -p dfroot/app/src/main/jniLibs/arm64-v8a
+          cp ksud-artifact/ksud dfroot/app/src/main/jniLibs/arm64-v8a/libksud.so
+          chmod +x dfroot/app/src/main/jniLibs/arm64-v8a/libksud.so
+          ls -l dfroot/app/src/main/jni/ko/ dfroot/app/src/main/jniLibs/arm64-v8a/
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Create signing config for debug build
+        run: |
+          keytool -genkeypair -v \
+            -keystore dfroot/keystore.jks \
+            -storepass android -keypass android \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US" -storetype PKCS12
+          cat > dfroot/signing.properties <<'EOF'
+          KEYSTORE_FILE=../keystore.jks
+          KEYSTORE_PASSWORD=android
+          KEY_ALIAS=androiddebugkey
+          KEY_PASSWORD=android
+          EOF
+
+      - name: Install Android SDK packages (preinstalled SDK)
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMGR="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | head -n 1)"
+          if [ -z "$SDKMGR" ]; then
+            echo "sdkmanager not found under $SDK_ROOT/cmdline-tools"
+            ls -la "$SDK_ROOT" /usr/local/lib/android/sdk 2>/dev/null || true
+            exit 1
+          fi
+          echo "sdkmanager: $SDKMGR"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+          "$SDKMGR" --install \
+            "platforms;android-37.0" \
+            "build-tools;37.0.0" \
+            "ndk;29.0.14206865" \
+            "cmake;3.22.1"
+
+      - name: Build DFRoot debug APK
+        working-directory: dfroot
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug --no-daemon
+
+      - name: Upload DFRoot APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: dfroot-a73-kernelsu-debug
+          path: dfroot/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
