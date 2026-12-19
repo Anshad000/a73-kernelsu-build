@@ -663,6 +663,11 @@ def patch_bootstrap(path: pathlib.Path) -> None:
         return
     main_anchor = "int main(void)\n{\n"
     text = replace_once(path, text, main_anchor, KSUD_STAGE_HELPER + main_anchor, "stage helper")
+    text = replace_once(
+        path, text, main_anchor,
+        main_anchor + "    char ksud_cmd[512];\n",
+        "ksud_cmd decl",
+    )
 
     old_call = (
         '    if (run_ctx(NULL, (char *[]){ KSUD_STAGE, "late-load", '
@@ -670,8 +675,10 @@ def patch_bootstrap(path: pathlib.Path) -> None:
     )
     new_call = (
         '    stage_ksud_for_late_load();\n'
-        '    if (run_ctx(NULL, (char *[]){ KSUD_STAGE, "late-load", '
-        '"--package-name", su_manager, "--kmi", "android11-5.4", NULL }) == 0) {\n'
+        '    snprintf(ksud_cmd, sizeof(ksud_cmd), '
+        '"exec %s late-load --package-name \'%s\' --kmi android11-5.4 '
+        '>/data/local/tmp/ksud.log 2>&1", KSUD_STAGE, su_manager);\n'
+        '    if (run_ctx(NULL, (char *[]){ "/system/bin/sh", "-c", ksud_cmd, NULL }) == 0) {\n'
     )
     text = replace_once(path, text, old_call, new_call, "late-load argv")
     path.write_text(text)
