@@ -385,6 +385,74 @@ jobs:
               pm.write_text(s)
               print("patch_memory includes patched")
 
+          kdp = root / "compat" / "samsung_kdp.c"
+          s = kdp.read_text()
+          old = "\n".join([
+              "#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)",
+              "    if (mutable_cred && kdp_usecount_sub_and_test_fn(1, mutable_cred))",
+              "#else",
+              "    if (mutable_cred && kdp_usecount_dec_and_test_fn(mutable_cred))",
+              "#endif",
+              "        __put_cred(mutable_cred);",
+              "#else",
+          ])
+          new = "\n".join([
+              "#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 11, 0)",
+              "    if (mutable_cred)",
+              "        put_cred(cred);",
+              "#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)",
+              "    if (mutable_cred && kdp_usecount_sub_and_test_fn(1, mutable_cred))",
+              "        __put_cred(mutable_cred);",
+              "#else",
+              "    if (mutable_cred && kdp_usecount_dec_and_test_fn(mutable_cred))",
+              "        __put_cred(mutable_cred);",
+              "#endif",
+              "#else",
+          ])
+          if old in s:
+              s = s.replace(old, new, 1)
+              print("samsung_kdp put_cred 5.4 fallback applied")
+          elif "put_cred(cred);" not in s:
+              raise SystemExit("samsung_kdp put_cred anchor missing")
+          old2 = "\n".join([
+              "#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)",
+              "    kdp_usecount_sub_and_test_fn = (kdp_usecount_sub_and_test_t)ksu_resolve_symbol_for_functable_hook(",
+              "        \"kdp_usecount_sub_and_test\");",
+              "    if (!kdp_usecount_sub_and_test_fn) {",
+              "        pr_err(\"Samsung KDP credential functions unavailable\\n\");",
+              "        return -ENOENT;",
+              "    }",
+              "#else",
+              "    kdp_usecount_dec_and_test_fn = (kdp_usecount_dec_and_test_t)ksu_resolve_symbol_for_functable_hook(",
+              "        \"kdp_usecount_dec_and_test\");",
+              "    if (!kdp_usecount_dec_and_test_fn) {",
+              "        pr_err(\"Samsung KDP credential functions unavailable\\n\");",
+              "        return -ENOENT;",
+              "    }",
+              "#endif",
+          ])
+          new2 = ("#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)\n"
+                  "    kdp_usecount_sub_and_test_fn = (kdp_usecount_sub_and_test_t)ksu_resolve_symbol_for_functable_hook(\n"
+                  "        \"kdp_usecount_sub_and_test\");\n"
+                  "    if (!kdp_usecount_sub_and_test_fn) {\n"
+                  "        pr_err(\"Samsung KDP credential functions unavailable\\n\");\n"
+                  "        return -ENOENT;\n"
+                  "    }\n"
+                  "#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)\n"
+                  "    kdp_usecount_dec_and_test_fn = (kdp_usecount_dec_and_test_t)ksu_resolve_symbol_for_functable_hook(\n"
+                  "        \"kdp_usecount_dec_and_test\");\n"
+                  "    if (!kdp_usecount_dec_and_test_fn) {\n"
+                  "        pr_err(\"Samsung KDP credential functions unavailable\\n\");\n"
+                  "        return -ENOENT;\n"
+                  "    }\n"
+                  "#endif")
+          if old2 in s:
+              s = s.replace(old2, new2, 1)
+              print("samsung_kdp init 5.4 fallback applied")
+          elif "#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)" not in s:
+              raise SystemExit("samsung_kdp init anchor missing")
+          kdp.write_text(s)
+
           kb = root / "Kbuild"
           s = kb.read_text()
           if "ksu_compat_5_4.h" not in s:
