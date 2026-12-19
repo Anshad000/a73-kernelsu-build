@@ -453,6 +453,121 @@ jobs:
               raise SystemExit("samsung_kdp init anchor missing")
           kdp.write_text(s)
 
+          initc = root / "core" / "init.c"
+          s = initc.read_text()
+          if "ksu_stage_mark" not in s:
+              s = s.replace(
+                  "#include <linux/fs.h>",
+                  "#include <linux/fs.h>\n#include <linux/err.h>\n#include <linux/string.h>\n#include <linux/fcntl.h>",
+                  1,
+              )
+              helper = (
+                  "static struct file *ksu_stage_file;\n"
+                  "\n"
+                  "void ksu_stage_mark(const char *stage)\n"
+                  "{\n"
+                  "    if (!IS_ERR_OR_NULL(ksu_stage_file)) {\n"
+                  "        kernel_write(ksu_stage_file, stage, strlen(stage), &ksu_stage_file->f_pos);\n"
+                  "        vfs_fsync(ksu_stage_file, 0);\n"
+                  "    }\n"
+                  "    pr_info(\"ksu-stage: %s\", stage);\n"
+                  "}\n"
+                  "\n"
+              )
+              anchor = "int __init kernelsu_init(void)\n{\n"
+              if anchor not in s:
+                  raise SystemExit("kernelsu_init anchor missing")
+              s = s.replace(anchor, helper + anchor, 1)
+              s = s.replace(
+                  anchor,
+                  anchor
+                  + "    ksu_stage_file = filp_open(\"/data/local/tmp/ksu-init-stage\", O_WRONLY | O_CREAT | O_TRUNC, 0644);\n"
+                  + "    ksu_stage_mark(\"00 entry\\n\");\n",
+                  1,
+              )
+
+              def mark_after(text, needle, mark):
+                  if needle not in text:
+                      raise SystemExit("missing anchor: " + needle)
+                  return text.replace(needle, needle + "    ksu_stage_mark(\"" + mark + "\");\n", 1)
+
+              def mark_before(text, needle, mark):
+                  if needle not in text:
+                      raise SystemExit("missing anchor: " + needle)
+                  return text.replace(needle, "    ksu_stage_mark(\"" + mark + "\");\n" + needle, 1)
+
+              s = mark_after(s, "    ksu_init_symbol_resolver();\n", "01 after symbol_resolver\\n")
+              s = mark_before(s, "    ret = ksu_samsung_kdp_init();\n", "02 before kdp_init\\n")
+              s = mark_after(s, "    ret = ksu_samsung_kdp_init();\n", "03 after kdp_init_call\\n")
+              s = mark_before(s, "    ksu_cred = prepare_creds();\n", "03b before prepare_creds\\n")
+              s = mark_after(s, "    ksu_cred = prepare_creds();\n", "03c after prepare_creds_call\\n")
+              s = mark_before(s, "    ret = ksu_samsung_defex_init();\n", "04 before defex_init\\n")
+              s = mark_after(s, "    ret = ksu_samsung_defex_init();\n", "04b after defex_init_call\\n")
+              s = mark_before(s, "    ksu_syscall_hook_init();\n", "05 before syscall_hook_init\\n")
+              s = mark_after(s, "    ksu_syscall_hook_init();\n", "06 after syscall_hook_init\\n")
+              s = mark_after(s, "    ksu_feature_init();\n", "07 after feature_init\\n")
+              s = mark_after(s, "    ksu_sulog_init();\n", "08 after sulog_init\\n")
+              s = mark_after(s, "    ksu_adb_root_init();\n", "09 after adb_root_init\\n")
+              s = mark_after(s, "    ksu_lsm_hook_init();\n", "09a after lsm_hook_init\\n")
+              s = mark_after(s, "    ksu_selinux_hide_init();\n", "09b after selinux_hide_init\\n")
+              s = mark_after(s, "    ksu_supercalls_init();\n", "09c after supercalls_init\\n")
+              s = mark_before(s, "        apply_kernelsu_rules();\n", "10 before apply_rules\\n")
+              s = mark_after(s, "        apply_kernelsu_rules();\n", "11 after apply_rules\\n")
+              s = mark_after(s, "        cache_sid();\n", "11a after cache_sid\\n")
+              s = mark_after(s, "        setup_ksu_cred();\n", "12 after setup_ksu_cred\\n")
+              s = mark_before(s, "        escape_to_root_for_init();\n", "13 before escape_to_root\\n")
+              s = mark_after(s, "        escape_to_root_for_init();\n", "14 after escape_to_root\\n")
+              s = mark_after(s, "        ksu_allowlist_init();\n", "15 after allowlist_init\\n")
+              s = mark_after(s, "        ksu_load_allow_list();\n", "16 after load_allow_list\\n")
+              s = mark_after(s, "        ksu_syscall_hook_manager_init();\n", "17 after hook_manager_init\\n")
+              s = mark_after(s, "        ksu_throne_tracker_init();\n", "18 after throne_tracker_init\\n")
+              s = mark_after(s, "        ksu_observer_init();\n", "19 after observer_init\\n")
+              s = mark_after(s, "        ksu_file_wrapper_init();\n", "20 after file_wrapper_init\\n")
+              s = mark_after(s, "        track_throne(false);\n", "21 after track_throne\\n")
+              s = mark_after(s, "            setenforce(true);\n", "22 after setenforce\\n")
+              end_anchor = "    return 0;\n}\n\nvoid __exit kernelsu_exit(void)"
+              if end_anchor not in s:
+                  raise SystemExit("kernelsu_init end anchor missing")
+              end_new = (
+                  "    ksu_stage_mark(\"99 init done\\n\");\n"
+                  "    if (!IS_ERR_OR_NULL(ksu_stage_file)) {\n"
+                  "        filp_close(ksu_stage_file, NULL);\n"
+                  "        ksu_stage_file = NULL;\n"
+                  "    }\n"
+                  "    return 0;\n}\n\nvoid __exit kernelsu_exit(void)"
+              )
+              s = s.replace(end_anchor, end_new, 1)
+              initc.write_text(s)
+              print("kernelsu init stage markers applied")
+
+          ap = root / "policy" / "app_profile.c"
+          s = ap.read_text()
+          if "ksu_stage_mark" not in s:
+              s = s.replace(
+                  '#include "ksu_samsung_kdp.h"',
+                  '#include "ksu_samsung_kdp.h"\nextern void ksu_stage_mark(const char *stage);',
+                  1,
+              )
+              old_sync = (
+                  "    setup_selinux(KERNEL_SU_CONTEXT, cred);\n"
+                  "    commit_creds(cred);\n"
+                  "    ksu_samsung_defex_sync_current();\n"
+              )
+              if old_sync not in s:
+                  raise SystemExit("escape_to_root_for_init anchor missing")
+              new_sync = (
+                  "    setup_selinux(KERNEL_SU_CONTEXT, cred);\n"
+                  "    ksu_stage_mark(\"13a before commit_creds\\n\");\n"
+                  "    commit_creds(cred);\n"
+                  "    ksu_stage_mark(\"13b after commit_creds\\n\");\n"
+                  "    ksu_stage_mark(\"13c before defex_sync\\n\");\n"
+                  "    ksu_samsung_defex_sync_current();\n"
+                  "    ksu_stage_mark(\"13d after defex_sync\\n\");\n"
+              )
+              s = s.replace(old_sync, new_sync, 1)
+              ap.write_text(s)
+              print("app_profile stage markers applied")
+
           kb = root / "Kbuild"
           s = kb.read_text()
           if "ksu_compat_5_4.h" not in s:
