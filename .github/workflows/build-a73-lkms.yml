@@ -57,6 +57,8 @@ jobs:
               "#ifndef _KSU_COMPAT_5_4_H",
               "#define _KSU_COMPAT_5_4_H",
               "#include <linux/version.h>",
+              "#include <linux/sched/task.h>",
+              "#include <linux/pid.h>",
               "#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)",
               "#ifndef TWA_RESUME",
               "#define TWA_RESUME true",
