@@ -681,6 +681,17 @@ def patch_bootstrap(path: pathlib.Path) -> None:
         '    if (run_ctx(NULL, (char *[]){ "/system/bin/sh", "-c", ksud_cmd, NULL }) == 0) {\n'
     )
     text = replace_once(path, text, old_call, new_call, "late-load argv")
+    else_anchor = (
+        '    } else {\n'
+        '        touch("/dev/dfme2");\n'
+        '    }\n'
+    )
+    dump_call = (
+        '    system("PATH=/system/bin:/vendor/bin; '
+        'dmesg > /data/local/tmp/dmesg.txt 2>&1; '
+        'cat /proc/kallsyms > /data/local/tmp/kallsyms.txt 2>&1");\n'
+    )
+    text = replace_once(path, text, else_anchor, else_anchor + dump_call, "capture dmesg/kallsyms")
     path.write_text(text)
 
 
