@@ -142,6 +142,29 @@ def patch_exp_c(path: pathlib.Path) -> None:
         "android12-5.10 table row",
     )
 
+    if "/dev/dfmod_ok" not in text:
+        lines = text.splitlines(keepends=True)
+        out = []
+        inserted = False
+        extra = [
+            '        { "/dev/dfmod_zero",   "finit_module returned 0",                     -1 },\n',
+            '        { "/dev/dfmod_ok",     "finit_module returned -ENODEV (dfroot init ran)", -1 },\n',
+            '        { "/dev/dfmod_eperm",  "finit_module failed: EPERM",                    -1 },\n',
+            '        { "/dev/dfmod_eacces", "finit_module failed: EACCES",                   -1 },\n',
+            '        { "/dev/dfmod_einval", "finit_module failed: EINVAL",                   -1 },\n',
+            '        { "/dev/dfmod_enoexec", "finit_module failed: ENOEXEC",                 -1 },\n',
+            '        { "/dev/dfmod_other",  "finit_module failed: other errno",              -1 },\n',
+            '        { "/dev/dfmod_openfail", "finit_module open failed",                    -1 },\n',
+        ]
+        for ln in lines:
+            out.append(ln)
+            if '"/dev/df",' in ln and 'libc++: loading custom module' in ln:
+                out.extend(extra)
+                inserted = True
+        if not inserted:
+            raise SystemExit(f"{path}: marker anchor not found")
+        text = "".join(out)
+
     # Pick a vendor library that is big enough to hold the 5.4 module.
     # On the A73, libstagefrighthw.so is only 0x5e80 bytes, so patching
     # 208416 bytes into it fails at EOF.
@@ -239,6 +262,112 @@ def patch_cmake(path: pathlib.Path) -> None:
     path.write_text(text)
 
 
+def patch_libcxx_asm(path: pathlib.Path) -> None:
+    text = path.read_text()
+    if "dfmod_ok" in text:
+        print(f"{path}: already patched")
+        return
+
+    start = text.find("    // ── grandchild: insmod the KO as vendor_modprobe")
+    end = text.find("myexit:", start)
+    if start < 0 or end < 0:
+        raise SystemExit(f"{path}: grandchild/myexit anchors not found")
+
+    new_block = "\n".join([
+        "    // Directly load the module from init context with finit_module.",
+        "    mov     x0, -100",
+        "    adr     x1, ko_target",
+        "    mov     x2, xzr",
+        "    mov     x3, xzr",
+        "    mov     x8, #SYS_openat",
+        "    svc     0",
+        "    tbnz    w0, #31, dfmod_open_fail",
+        "",
+        "    adr     x1, empty_str",
+        "    mov     x2, xzr",
+        "    mov     x8, #SYS_finit_module",
+        "    svc     0",
+        "",
+        "    cbz     w0, dfmod_mark_zero",
+        "    cmn     w0, #19",
+        "    b.eq    dfmod_mark_ok",
+        "    cmn     w0, #1",
+        "    b.eq    dfmod_mark_eperm",
+        "    cmn     w0, #13",
+        "    b.eq    dfmod_mark_eacces",
+        "    cmn     w0, #22",
+        "    b.eq    dfmod_mark_einval",
+        "    cmn     w0, #8",
+        "    b.eq    dfmod_mark_enoexec",
+        "    b       dfmod_mark_other",
+        "",
+        "dfmod_mark_zero:",
+        "    create_mark dfmod_zero",
+        "    b       myexit",
+        "dfmod_mark_ok:",
+        "    create_mark dfmod_ok",
+        "    b       myexit",
+        "dfmod_mark_eperm:",
+        "    create_mark dfmod_eperm",
+        "    b       myexit",
+        "dfmod_mark_eacces:",
+        "    create_mark dfmod_eacces",
+        "    b       myexit",
+        "dfmod_mark_einval:",
+        "    create_mark dfmod_einval",
+        "    b       myexit",
+        "dfmod_mark_enoexec:",
+        "    create_mark dfmod_enoexec",
+        "    b       myexit",
+        "dfmod_mark_other:",
+        "    create_mark dfmod_other",
+        "    b       myexit",
+        "dfmod_open_fail:",
+        "    create_mark dfmod_openfail",
+        "    b       myexit",
+        "",
+    ])
+    text = text[:start] + new_block + text[end:]
+
+    data_anchor = (
+        "libcxx_ko_target_off:\n"
+        "    .int ko_target - libcxx_data\n"
+        "\n"
+        "    .align 4\n"
+        "\n"
+        "libcxx_start:\n"
+    )
+    data_new = (
+        "libcxx_ko_target_off:\n"
+        "    .int ko_target - libcxx_data\n"
+        "\n"
+        "empty_str:\n"
+        "    .asciz \"\"\n"
+        "dfmod_zero:\n"
+        "    .asciz \"/dev/dfmod_zero\"\n"
+        "dfmod_ok:\n"
+        "    .asciz \"/dev/dfmod_ok\"\n"
+        "dfmod_eperm:\n"
+        "    .asciz \"/dev/dfmod_eperm\"\n"
+        "dfmod_eacces:\n"
+        "    .asciz \"/dev/dfmod_eacces\"\n"
+        "dfmod_einval:\n"
+        "    .asciz \"/dev/dfmod_einval\"\n"
+        "dfmod_enoexec:\n"
+        "    .asciz \"/dev/dfmod_enoexec\"\n"
+        "dfmod_other:\n"
+        "    .asciz \"/dev/dfmod_other\"\n"
+        "dfmod_openfail:\n"
+        "    .asciz \"/dev/dfmod_openfail\"\n"
+        "\n"
+        "    .align 4\n"
+        "\n"
+        "libcxx_start:\n"
+    )
+    text = replace_once(path, text, data_anchor, data_new, "finit markers")
+    path.write_text(text)
+
+
 def patch_bootstrap(path: pathlib.Path) -> None:
     text = path.read_text()
     if "--kmi" in text:
@@ -290,6 +419,7 @@ def main() -> None:
 
     patch_dfroot_c(root / "lkm" / "dfroot.c")
     patch_exp_c(root / "app" / "src" / "main" / "jni" / "exp.c")
+    patch_libcxx_asm(root / "app" / "src" / "main" / "jni" / "libcxx.S")
     patch_cmake(root / "app" / "src" / "main" / "jni" / "CMakeLists.txt")
     patch_bootstrap(root / "app" / "src" / "main" / "jni" / "bootstrap.c")
     patch_exploit_runner(
