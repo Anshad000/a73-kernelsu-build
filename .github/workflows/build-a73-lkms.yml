@@ -536,6 +536,7 @@ jobs:
             LLVM=1 LLVM_IAS=1 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
             CROSS_COMPILE=aarch64-linux-gnu- DISABLE_WRAPPER=1 KCFLAGS="-Wno-error" \
             CONFIG_KSU=m \
+            CONFIG_MODVERSIONS= \
             CONFIG_KSU_SAMSUNG_KDP=y \
             CONFIG_KSU_SAMSUNG_RKP=y \
             CONFIG_KSU_SAMSUNG_DEFEX=y \
@@ -549,6 +550,13 @@ jobs:
             exit "$rc"
           fi
           cp kernelsu/kernel/kernelsu.ko artifacts/kernelsu-android11-5.4.ko
+          # The ksud late-loader expects an empty __versions section (size 0).
+          if ! llvm-readelf -SW artifacts/kernelsu-android11-5.4.ko | grep -q '__versions'; then
+            : > /tmp/empty_versions
+            llvm-objcopy --add-section __versions=/tmp/empty_versions \
+              --set-section-flags __versions=alloc,readonly,data \
+              artifacts/kernelsu-android11-5.4.ko
+          fi
           strings artifacts/kernelsu-android11-5.4.ko | grep '^vermagic=' || true
           llvm-readelf -SW artifacts/kernelsu-android11-5.4.ko | grep -E '__versions|\.symtab' || true
           set -e
