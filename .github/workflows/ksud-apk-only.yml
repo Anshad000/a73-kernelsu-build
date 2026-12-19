@@ -108,6 +108,7 @@ jobs:
           test -n "$SCRIPT"
           echo "Using $SCRIPT"
           python3 "$SCRIPT" dfroot
+          mkdir -p dfroot/app/src/main/jni/ko
           cp artifacts/dfroot-android11-5.4.ko dfroot/app/src/main/jni/ko/dfroot-android11-5.4.ko
           mkdir -p dfroot/app/src/main/jniLibs/arm64-v8a
           cp ksud-artifact/ksud dfroot/app/src/main/jniLibs/arm64-v8a/libksud.so
