@@ -552,11 +552,6 @@ jobs:
               if end_anchor not in s:
                   raise SystemExit("kernelsu_init end anchor missing")
               end_new = (
-                  "    ksu_stage_mark(\"98 before final close\\n\");\n"
-                  "    if (!IS_ERR_OR_NULL(ksu_stage_file)) {\n"
-                  "        filp_close(ksu_stage_file, NULL);\n"
-                  "        ksu_stage_file = NULL;\n"
-                  "    }\n"
                   "    ksu_stage_mark(\"99 init done\\n\");\n"
                   "    return 0;\n}\n\nvoid __exit kernelsu_exit(void)"
               )
