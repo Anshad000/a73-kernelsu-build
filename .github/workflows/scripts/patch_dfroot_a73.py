@@ -679,8 +679,10 @@ def patch_bootstrap(path: pathlib.Path) -> None:
         '"exec %s late-load --package-name \'%s\' --kmi android11-5.4 '
         '>/data/local/tmp/ksud.log 2>&1", KSUD_STAGE, su_manager);\n'
         '    system("PATH=/system/bin:/vendor/bin; '
-        '( i=0; while [ $i -lt 90 ]; do dmesg -c >> /data/local/tmp/live-dmesg.txt 2>&1; sync; i=$((i+1)); sleep 1; done ) & '
-        '( i=0; while [ $i -lt 90 ]; do logcat -d -b all -t 200 >> /data/local/tmp/live-logcat.txt 2>&1; sync; i=$((i+1)); sleep 1; done ) &");\n'
+        'rm -f /data/local/tmp/live-dmesg-stream.txt /data/local/tmp/live-logcat-stream.txt; '
+        'logcat -b all -f /data/local/tmp/live-logcat-stream.txt & '
+        'dmesg -w > /data/local/tmp/live-dmesg-stream.txt 2>&1 & '
+        '( i=0; while [ $i -lt 300 ]; do sync; i=$((i+1)); sleep 0.2; done ) &");\n'
         '    if (run_ctx(NULL, (char *[]){ "/system/bin/sh", "-c", ksud_cmd, NULL }) == 0) {\n'
     )
     text = replace_once(path, text, old_call, new_call, "late-load argv")
