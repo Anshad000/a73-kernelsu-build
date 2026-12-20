@@ -390,7 +390,6 @@ def patch_exp_c(path: pathlib.Path) -> None:
             "static const char *detect_ko_target(void) {\n"
             "    static char selected[256];\n"
             "    static const char *const candidates[] = {\n"
-            "        \"/vendor/lib/modules/5.4-gki/mhi_bus.ko\",\n"
             "        \"/vendor/lib/modules/5.4-gki/icnss2.ko\",\n"
             "        \"/vendor/lib/modules/5.4-gki/qcedev-mod.ko\",\n"
             "        \"/vendor/lib/modules/5.4-gki/qseecom-mod.ko\",\n"
@@ -462,6 +461,7 @@ def patch_exp_c(path: pathlib.Path) -> None:
             exploit_anchor + "    probe_module_versions(libcxx_ko_target);\n",
             "module probe call",
         )
+    text = text.replace('"/dev/df"', '"/dev/df2"')
     path.write_text(text)
 
 
@@ -598,6 +598,9 @@ def patch_libcxx_execmark(path: pathlib.Path) -> None:
         print(f"{path}: already patched")
         return
 
+    if '.asciz "/dev/df"\n' in text:
+        text = text.replace('.asciz "/dev/df"\n', '.asciz "/dev/df2"\n', 1)
+
     exec_anchor = '    // execve("/vendor/bin/insmod"'
     if exec_anchor not in text:
         raise SystemExit(f"{path}: execve anchor not found")
@@ -651,8 +654,15 @@ def patch_bootstrap(path: pathlib.Path) -> None:
     text = replace_once(path, text, main_anchor, KSUD_STAGE_HELPER + main_anchor, "stage helper")
     text = replace_once(
         path, text, main_anchor,
-        main_anchor + "    char ksud_cmd[512];\n",
-        "ksud_cmd decl",
+        main_anchor + "    char ksud_cmd[512];\n" + (
+            '    system("PATH=/system/bin:/vendor/bin; umask 0; '
+            'cat /sys/fs/pstore/* > /data/local/tmp/pstore-dump.txt 2>&1; '
+            'ls -la /sys/fs/pstore > /data/local/tmp/pstore-list.txt 2>&1; sync");\n'
+            '    if (access("/data/local/tmp/skip-ksud", F_OK) == 0) {\n'
+            '        return 0;\n'
+            '    }\n'
+        ),
+        "ksud_cmd decl + pstore-only skip",
     )
 
     old_call = (
@@ -701,6 +711,16 @@ def patch_exploit_runner(path: pathlib.Path) -> None:
     new = '        stageBin(ctx, new File(ctx.getApplicationInfo().nativeLibraryDir, "libksud.so"), "ksud"); // stage custom ksud bundled with DFRoot\n'
     text = replace_once(path, text, old, new, "ksud source")
     path.write_text(text)
+
+
+def patch_java_markers(root: pathlib.Path) -> None:
+    java_dir = root / "app" / "src" / "main" / "java" / "df" / "root"
+    for p in java_dir.glob("*.java"):
+        text = p.read_text()
+        new = text.replace('"/dev/df"', '"/dev/df2"')
+        if new != text:
+            p.write_text(new)
+            print(f"{p}: marker -> /dev/df2")
 
 
 def patch_gradle(path: pathlib.Path) -> None:
@@ -770,6 +790,7 @@ def main() -> None:
     patch_exploit_runner(
         root / "app" / "src" / "main" / "java" / "df" / "root" / "ExploitRunner.java"
     )
+    patch_java_markers(root)
     patch_gradle(root / "app" / "build.gradle.kts")
     patch_gradle_repos(root / "settings.gradle.kts")
 
