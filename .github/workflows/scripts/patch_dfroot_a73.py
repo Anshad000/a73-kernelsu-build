@@ -390,8 +390,6 @@ def patch_exp_c(path: pathlib.Path) -> None:
             "static const char *detect_ko_target(void) {\n"
             "    static char selected[256];\n"
             "    static const char *const candidates[] = {\n"
-            "        \"/vendor/lib/modules/5.4-gki/nvt_36xxx.ko\",\n"
-            "        \"/vendor/lib/modules/5.4-gki/pci-msm-drv.ko\",\n"
             "        \"/vendor/lib/modules/5.4-gki/mhi_bus.ko\",\n"
             "        \"/vendor/lib/modules/5.4-gki/icnss2.ko\",\n"
             "        \"/vendor/lib/modules/5.4-gki/qcedev-mod.ko\",\n"
@@ -596,38 +594,30 @@ def patch_libcxx_asm(path: pathlib.Path) -> None:
 
 def patch_libcxx_execmark(path: pathlib.Path) -> None:
     text = path.read_text()
-    if "dfexec_eacces" in text:
+    if "dfinsmod_log_str" in text:
         print(f"{path}: already patched")
         return
 
-    marker_pos = text.find("\nmyexit:\n")
-    if marker_pos < 0:
-        marker_pos = text.find("\nmyexit:")
-    if marker_pos < 0:
-        raise SystemExit(f"{path}: myexit label not found")
-
-    code = (
+    exec_anchor = '    // execve("/vendor/bin/insmod"'
+    if exec_anchor not in text:
+        raise SystemExit(f"{path}: execve anchor not found")
+    redirect_code = (
         "\n"
-        "    // execve failed; w0 = -errno\n"
-        "    adr     x1, dfexec_other_str\n"
-        "    cmn     w0, #2\n"
-        "    b.eq    dfexec_enoent_mk\n"
-        "    cmn     w0, #13\n"
-        "    b.eq    dfexec_eacces_mk\n"
-        "    b       dfexec_mk\n"
-        "dfexec_enoent_mk:\n"
-        "    adr     x1, dfexec_enoent_str\n"
-        "    b       dfexec_mk\n"
-        "dfexec_eacces_mk:\n"
-        "    adr     x1, dfexec_eacces_str\n"
-        "dfexec_mk:\n"
+        "    // Redirect insmod stderr to /dev/dfinsmod.log\n"
         "    mov     x0, -100\n"
-        "    movl    x2, (O_CREAT|O_EXCL|O_CLOEXEC)\n"
-        "    mov     x3, xzr\n"
+        "    adr     x1, dfinsmod_log_str\n"
+        "    movl    x2, (O_CREAT|O_WRONLY|O_TRUNC)\n"
+        "    mov     x3, #438\n"
         "    mov     x8, #SYS_openat\n"
         "    svc     0\n"
+        "    tbnz    w0, #31, dfinsmod_redir_done\n"
+        "    mov     w1, #STDERR_FILENO\n"
+        "    mov     x2, xzr\n"
+        "    mov     x8, #SYS_dup3\n"
+        "    svc     0\n"
+        "dfinsmod_redir_done:\n"
     )
-    text = text[:marker_pos] + code + text[marker_pos:]
+    text = replace_once(path, text, exec_anchor, redirect_code + exec_anchor, "insmod stderr redirect")
 
     data_anchor = (
         "libcxx_ko_target_off:\n"
@@ -641,18 +631,14 @@ def patch_libcxx_execmark(path: pathlib.Path) -> None:
         "libcxx_ko_target_off:\n"
         "    .int ko_target - libcxx_data\n"
         "\n"
-        "dfexec_eacces_str:\n"
-        "    .asciz \"/dev/dfexec_eacces\"\n"
-        "dfexec_enoent_str:\n"
-        "    .asciz \"/dev/dfexec_enoent\"\n"
-        "dfexec_other_str:\n"
-        "    .asciz \"/dev/dfexec_other\"\n"
+        "dfinsmod_log_str:\n"
+        "    .asciz \"/dev/dfinsmod.log\"\n"
         "\n"
         "    .align 4\n"
         "\n"
         "libcxx_start:\n"
     )
-    text = replace_once(path, text, data_anchor, data_new, "execfail markers")
+    text = replace_once(path, text, data_anchor, data_new, "insmod log path")
     path.write_text(text)
 
 
