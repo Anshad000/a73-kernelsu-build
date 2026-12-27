@@ -49,8 +49,8 @@ KO_INCBIN = (
 
 KSUD_STAGE_HELPER = """static int stage_ksud_for_late_load(void)
 {
-    mkdir("/data/adb", 0755);
-    mkdir("/data/adb/modules", 0755);
+    system("PATH=/system/bin:/vendor/bin; umask 0; "
+           "mkdir -p /data/adb/modules && chmod 0755 /data/adb /data/adb/modules 2>/dev/null");
 
     int in = open(KSUD_STAGE, O_RDONLY | O_CLOEXEC);
     if (in < 0)
@@ -483,119 +483,6 @@ def patch_cmake(path: pathlib.Path) -> None:
     path.write_text(text)
 
 
-def patch_libcxx_asm(path: pathlib.Path) -> None:
-    text = path.read_text()
-    if "dfmod_ok" in text:
-        print(f"{path}: already patched")
-        return
-
-    start = text.find("    // ── grandchild: insmod the KO as vendor_modprobe")
-    end = text.find("myexit:", start)
-    if start < 0 or end < 0:
-        raise SystemExit(f"{path}: grandchild/myexit anchors not found")
-
-    new_block = "\n".join([
-        "    // Directly load the module from init context with finit_module.",
-        "    mov     x0, -100",
-        "    adr     x1, ko_target",
-        "    mov     x2, xzr",
-        "    mov     x3, xzr",
-        "    mov     x8, #SYS_openat",
-        "    svc     0",
-        "    tbnz    w0, #31, dfmod_open_fail",
-        "",
-        "    adr     x1, empty_str",
-        "    mov     x2, xzr",
-        "    mov     x8, #SYS_finit_module",
-        "    svc     0",
-        "",
-        "    adr     x1, dfmod_other_str",
-        "    cbz     w0, dfmod_mk_ok",
-        "    cmn     w0, #19",
-        "    b.eq    dfmod_mk_ok",
-        "    cmn     w0, #1",
-        "    b.eq    dfmod_mk_selinux",
-        "    cmn     w0, #13",
-        "    b.eq    dfmod_mk_selinux",
-        "    cmn     w0, #22",
-        "    b.eq    dfmod_mk_invalid",
-        "    cmn     w0, #8",
-        "    b.eq    dfmod_mk_invalid",
-        "    b       dfmod_mk_create",
-        "dfmod_mk_ok:",
-        "    adr     x1, dfmod_ok_str",
-        "    b       dfmod_mk_create",
-        "dfmod_mk_selinux:",
-        "    adr     x1, dfmod_selinux_str",
-        "    b       dfmod_mk_create",
-        "dfmod_mk_invalid:",
-        "    adr     x1, dfmod_invalid_str",
-        "    b       dfmod_mk_create",
-        "dfmod_open_fail:",
-        "    adr     x1, dfmod_openfail_str",
-        "dfmod_mk_create:",
-        "    mov     x0, -100",
-        "    movl    x2, (O_CREAT|O_EXCL|O_CLOEXEC)",
-        "    mov     x3, xzr",
-        "    mov     x8, #SYS_openat",
-        "    svc     0",
-        "    b       myexit",
-        "",
-    ])
-    text = text[:start] + new_block + text[end:]
-
-    old_data = (
-        "mutex_file:\n"
-        "    .asciz \"/dev/df\"\n"
-        "selinux_ctx:\n"
-        "    .asciz \"u:r:vendor_modprobe:s0\"\n"
-        "selinux_ctx_end:\n"
-        "attr_exec:\n"
-        "    .asciz \"/proc/self/attr/exec\"\n"
-        "exe_path:\n"
-        "    .asciz \"/vendor/bin/insmod\"\n"
-        "ko_target:\n"
-    )
-    new_data_head = (
-        "mutex_file:\n"
-        "    .asciz \"/dev/df\"\n"
-        "ko_target:\n"
-    )
-    text = replace_once(path, text, old_data, new_data_head, "drop unused strings")
-
-    data_anchor = (
-        "libcxx_ko_target_off:\n"
-        "    .int ko_target - libcxx_data\n"
-        "\n"
-        "    .align 4\n"
-        "\n"
-        "libcxx_start:\n"
-    )
-    data_new = (
-        "libcxx_ko_target_off:\n"
-        "    .int ko_target - libcxx_data\n"
-        "\n"
-        "empty_str:\n"
-        "    .asciz \"\"\n"
-        "dfmod_ok_str:\n"
-        "    .asciz \"/dev/dfmod_ok\"\n"
-        "dfmod_selinux_str:\n"
-        "    .asciz \"/dev/dfmod_selinux\"\n"
-        "dfmod_invalid_str:\n"
-        "    .asciz \"/dev/dfmod_invalid\"\n"
-        "dfmod_other_str:\n"
-        "    .asciz \"/dev/dfmod_other\"\n"
-        "dfmod_openfail_str:\n"
-        "    .asciz \"/dev/dfmod_openfail\"\n"
-        "\n"
-        "    .align 4\n"
-        "\n"
-        "libcxx_start:\n"
-    )
-    text = replace_once(path, text, data_anchor, data_new, "finit markers")
-    path.write_text(text)
-
-
 def patch_libcxx_execmark(path: pathlib.Path) -> None:
     text = path.read_text()
     if "dfinsmod_log_str" in text:
@@ -689,10 +576,10 @@ def patch_bootstrap(path: pathlib.Path) -> None:
                     f'    if (!{var}) return errno == ENOENT ? 0 : -1;'
                 )
             text = text.replace(old, new, 1)
-            path.write_text(text)
             print(f"{path}: patched disable_modules ENOENT fallback")
 
     if "--kmi" in text:
+        path.write_text(text)
         print(f"{path}: already patched")
         return
 
@@ -830,7 +717,6 @@ def main() -> None:
     patch_dfroot_c(root / "lkm" / "dfroot.c")
     patch_exp_c(root / "app" / "src" / "main" / "jni" / "exp.c")
     patch_libcxx_execmark(root / "app" / "src" / "main" / "jni" / "libcxx.S")
-    patch_libcxx_asm(root / "app" / "src" / "main" / "jni" / "libcxx.S")
     patch_cmake(root / "app" / "src" / "main" / "jni" / "CMakeLists.txt")
     patch_bootstrap(root / "app" / "src" / "main" / "jni" / "bootstrap.c")
     patch_exploit_runner(
