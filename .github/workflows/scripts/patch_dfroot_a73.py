@@ -15,6 +15,7 @@ Applies:
 Idempotent: running it twice is safe.
 """
 import pathlib
+import re
 import sys
 
 NEW_SELINUX_BLOCK = """    // Disable SELinux.
@@ -48,6 +49,9 @@ KO_INCBIN = (
 
 KSUD_STAGE_HELPER = """static int stage_ksud_for_late_load(void)
 {
+    mkdir("/data/adb", 0755);
+    mkdir("/data/adb/modules", 0755);
+
     int in = open(KSUD_STAGE, O_RDONLY | O_CLOEXEC);
     if (in < 0)
         return -1;
@@ -647,10 +651,51 @@ def patch_libcxx_execmark(path: pathlib.Path) -> None:
 
 def patch_bootstrap(path: pathlib.Path) -> None:
     text = path.read_text()
+
+    # Ensure /data/adb and /data/adb/modules exist early so disable_modules()
+    # and ksud late-load staging do not fail on a fresh device.
+    main_anchor = "int main(void)\n{\n"
+    early_mkdir = (
+        '    system("PATH=/system/bin:/vendor/bin; '
+        'umask 0; mkdir -p /data/adb/modules && '
+        'chmod 0755 /data/adb /data/adb/modules 2>/dev/null");\n'
+    )
+    if "mkdir -p /data/adb/modules" not in text and main_anchor in text:
+        text = replace_once(
+            path, text, main_anchor, main_anchor + early_mkdir,
+            "early mkdir /data/adb/modules"
+        )
+
+    # DFRoot v4.7 disable_modules() returns -1 when /data/adb/modules is absent.
+    # Treat ENOENT as success (nothing to disable).
+    if 'opendir("/data/adb/modules")' in text and "ENOENT" not in text:
+        pat = re.compile(
+            r'opendir\("/data/adb/modules"\);\s*if\s*\(!\s*(\w+)\s*\)\s*(?:\{\s*)?return\s+-1;(?:\s*\})?'
+        )
+        m = pat.search(text)
+        if m:
+            var = m.group(1)
+            old = m.group(0)
+            if "{" in old:
+                new = (
+                    'opendir("/data/adb/modules");\n'
+                    f'    if (!{var}) {{\n'
+                    '        return errno == ENOENT ? 0 : -1;\n'
+                    '    }'
+                )
+            else:
+                new = (
+                    'opendir("/data/adb/modules");\n'
+                    f'    if (!{var}) return errno == ENOENT ? 0 : -1;'
+                )
+            text = text.replace(old, new, 1)
+            path.write_text(text)
+            print(f"{path}: patched disable_modules ENOENT fallback")
+
     if "--kmi" in text:
         print(f"{path}: already patched")
         return
-    main_anchor = "int main(void)\n{\n"
+
     text = replace_once(path, text, main_anchor, KSUD_STAGE_HELPER + main_anchor, "stage helper")
     text = replace_once(
         path, text, main_anchor,
@@ -785,6 +830,7 @@ def main() -> None:
     patch_dfroot_c(root / "lkm" / "dfroot.c")
     patch_exp_c(root / "app" / "src" / "main" / "jni" / "exp.c")
     patch_libcxx_execmark(root / "app" / "src" / "main" / "jni" / "libcxx.S")
+    patch_libcxx_asm(root / "app" / "src" / "main" / "jni" / "libcxx.S")
     patch_cmake(root / "app" / "src" / "main" / "jni" / "CMakeLists.txt")
     patch_bootstrap(root / "app" / "src" / "main" / "jni" / "bootstrap.c")
     patch_exploit_runner(
