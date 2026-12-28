@@ -9,8 +9,6 @@ permissions:
 env:
   ARCH: arm64
   DEFCONFIG: vendor/a73xq_eur_open_defconfig
-  # Reproduce the phone's exact UTS_RELEASE:
-  # 5.4.289 + CONFIG_LOCALVERSION(-qgki) + LOCALVERSION + -ab$(BUILD_NUMBER)
   LOCALVERSION: "-32200428"
   BUILD_NUMBER: "A736BXXSCGZF1"
   EXPECTED_UTS: "5.4.289-qgki-32200428-abA736BXXSCGZF1"
@@ -59,7 +57,6 @@ jobs:
       - name: Clone DFRoot v4.7 and patched KernelSU v3.2.5
         run: |
           git clone --depth 1 --branch v4.7 https://github.com/diabl0w/DFRoot.git dfroot
-          # Full history is needed for KernelSU's KSU_VERSION (git rev-list --count).
           git clone --branch v3.2.5 https://github.com/tiann/KernelSU.git kernelsu
           curl -fsSL -o kernelsu-samsung.patch "$RMPATCH_URL"
           (cd kernelsu && git apply ../kernelsu-samsung.patch)
@@ -322,7 +319,6 @@ jobs:
           elif new not in s:
               raise SystemExit("core/init.c permissive anchor missing")
 
-          # 5.4 has no __NR_faccessat2 syscall; drop its kprobe code
           shm = root / "hook" / "syscall_hook_manager.c"
           s = shm.read_text()
           blocks = [
@@ -606,7 +602,7 @@ jobs:
               ap.write_text(s)
               print("app_profile stage markers applied")
 
-          # Robustly guard REBOOT_SYMBOL / __arm64_sys_reboot kprobe on Samsung NO_PATCH_TEXT builds
+          # Robustly guard REBOOT_SYMBOL / __arm64_sys_reboot kprobe
           import re
           all_files = list(root.rglob("*.c")) + list(root.rglob("*.h"))
           candidates = []
@@ -617,15 +613,6 @@ jobs:
                   continue
               has_reg = ("register_kprobe" in s)
               has_sym = ("REBOOT_SYMBOL" in s) or ("__arm64_sys_reboot" in s)
-              if has_sym:
-                  print(f"=== Mention of reboot symbol in {p} (register_kprobe={has_reg}) ===")
-                  lines = s.splitlines()
-                  for idx, line in enumerate(lines):
-                      if "REBOOT_SYMBOL" in line or "__arm64_sys_reboot" in line or "register_kprobe" in line:
-                          start = max(0, idx - 3)
-                          end = min(len(lines), idx + 4)
-                          for j in range(start, end):
-                              print(f"  {j+1}: {lines[j]}")
               if p.suffix == ".c" and has_reg:
                   if has_sym or "reboot" in p.name.lower() or "supercall" in p.name.lower():
                       candidates.append((p, s))
@@ -700,6 +687,63 @@ jobs:
           else:
               print("WARNING: No candidate .c file found for reboot kprobe guard")
 
+          # --- Fix SELinux contexts for Samsung ---
+          selinux_patched = 0
+          for p in list(root.rglob("*.c")) + list(root.rglob("*.h")):
+              try:
+                  s = p.read_text()
+              except UnicodeDecodeError:
+                  continue
+              s2 = s.replace('"u:r:ksu:s0"', '"u:r:init:s0"')
+              s2 = s2.replace('"u:object_r:ksu_file:s0"', '"u:object_r:system_file:s0"')
+              if s2 != s:
+                  p.write_text(s2)
+                  print(f"SELinux: replaced contexts in {p}")
+                  selinux_patched += 1
+          print(f"SELinux: contexts replaced in {selinux_patched} files")
+
+          # --- Force-accept me.weishu.kernelsu as manager ---
+          mgr_patched = 0
+          for p in list(root.rglob("*.c")):
+              try:
+                  s = p.read_text()
+              except UnicodeDecodeError:
+                  continue
+              if "is_manager" in s and ("base.apk" in s or "search_manager" in s):
+                  if "ksu_force_accept_manager" not in s:
+                      lines = s.splitlines(keepends=True)
+                      last_inc = 0
+                      for idx, line in enumerate(lines):
+                          if line.lstrip().startswith("#include"):
+                              last_inc = idx + 1
+                      helper = (
+                          "\n"
+                          "static inline int ksu_force_accept_manager(const char *path)\n"
+                          "{\n"
+                          "    return path && strstr(path, \"me.weishu.kernelsu\") != NULL;\n"
+                          "}\n"
+                      )
+                      lines.insert(last_inc, helper)
+                      s = "".join(lines)
+                  import re as _re4
+                  patched = False
+                  pat = _re4.compile(
+                      r'(\w*is_manager\w*\s*=\s*)([^;]*?(?:verify_manager_apk|apk_sign|is_valid|check)[^;]*);'
+                  )
+                  m = pat.search(s)
+                  if m and "ksu_force_accept_manager" not in m.group(2):
+                      s = s[:m.start()] + m.group(1) + "(" + m.group(2) + ") || ksu_force_accept_manager(" + "apk_path" + ");" + s[m.end():]
+                      patched = True
+                  if patched:
+                      p.write_text(s)
+                      print(f"Manager: patched is_manager override in {p}")
+                      mgr_patched += 1
+                  else:
+                      for line in s.splitlines():
+                          if "is_manager" in line and "apk" in line.lower():
+                              print(f"Manager: candidate line in {p}: {line.strip()}")
+          print(f"Manager: patched {mgr_patched} files")
+
           kb = root / "Kbuild"
           s = kb.read_text()
           if "ksu_compat_5_4.h" not in s:
@@ -709,7 +753,7 @@ jobs:
               s += "ccflags-$(CONFIG_KSU_SAMSUNG_RKP) += -DCONFIG_KSU_SAMSUNG_RKP\n"
               s += "ccflags-$(CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT) += -DCONFIG_KSU_SAMSUNG_NO_PATCH_TEXT\n"
           kb.write_text(s)
-          print("5.4 compatibility patches applied (including Samsung KDP/RKP/NO_PATCH_TEXT ccflags and robust reboot kprobe guard)")
+          print("5.4 compatibility patches applied (Samsung KDP/RKP/NO_PATCH_TEXT ccflags, reboot kprobe guard, SELinux contexts, manager accept)")
           PY
 
       - name: Quiet CC_VERSION_TEXT pipe noise
@@ -745,8 +789,6 @@ jobs:
 
       - name: Build GNU Make 4.3
         run: |
-          # Ubuntu 24.04 ships GNU make 4.4, which rejects this kernel's
-          # techpack audio Kbuild ("prerequisites cannot be defined in recipes").
           for url in https://ftp.gnu.org/gnu/make/make-4.3.tar.gz https://mirrors.kernel.org/gnu/make/make-4.3.tar.gz; do
             if curl -fL --retry 3 --connect-timeout 30 -o make-4.3.tar.gz "$url"; then break; fi
             rm -f make-4.3.tar.gz
@@ -806,8 +848,6 @@ jobs:
               | grep -v 'LLVM ERROR: IO failure' | tail -n 80 || true
             exit "$rc"
           fi
-          # In-tree device modules are not needed for this project. vmlinux and
-          # Module.symvers from the Image build are enough for external modules.
           ls -l out/vmlinux out/Module.symvers
           df -h
 
@@ -847,7 +887,7 @@ jobs:
           fi
           ls -l kernel/out/security/selinux || true
 
-      - name: Build kernelsu.ko for 5.4 (Samsung KDP/RKP/DEFEX, experimental)
+      - name: Build kernelsu.ko for 5.4
         id: ksu
         run: |
           export PATH="$HOME/make43/bin:$GITHUB_WORKSPACE/toolchain/bin:$PATH"
@@ -875,7 +915,7 @@ jobs:
             exit 1
           fi
           echo "=== KernelSU Samsung config check ==="
-          strings artifacts/kernelsu-android11-5.4.ko | grep -iE "samsung|rkp|kdp|NO_PATCH_TEXT" | head -n 20 || true
+          strings artifacts/kernelsu-android11-5.4.ko | grep -iE "samsung|rkp|kdp|NO_PATCH_TEXT|init:s0" | head -n 30 || true
 
       - name: Upload LKM artifacts
         if: always()
@@ -917,10 +957,8 @@ jobs:
           SDKMGR="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | head -n 1)"
           if [ -z "$SDKMGR" ]; then
             echo "sdkmanager not found under $SDK_ROOT/cmdline-tools"
-            ls -la "$SDK_ROOT" /usr/local/lib/android/sdk 2>/dev/null || true
             exit 1
           fi
-          echo "sdkmanager: $SDKMGR"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
@@ -1001,16 +1039,14 @@ jobs:
           KEY_PASSWORD=android
           EOF
 
-      - name: Install Android SDK packages (preinstalled SDK)
+      - name: Install Android SDK packages
         run: |
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
           SDKMGR="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | head -n 1)"
           if [ -z "$SDKMGR" ]; then
             echo "sdkmanager not found under $SDK_ROOT/cmdline-tools"
-            ls -la "$SDK_ROOT" /usr/local/lib/android/sdk 2>/dev/null || true
             exit 1
           fi
-          echo "sdkmanager: $SDKMGR"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
