@@ -606,6 +606,88 @@ jobs:
               ap.write_text(s)
               print("app_profile stage markers applied")
 
+          # Disable __arm64_sys_reboot kprobe on Samsung NO_PATCH_TEXT builds
+          # to avoid RKP/KDP IABT at __arm64_sys_reboot+0x0
+          import re
+          reboot_kp_names = set()
+          all_files = list(root.rglob("*.c")) + list(root.rglob("*.h"))
+          for p in all_files:
+              try:
+                  s = p.read_text()
+              except UnicodeDecodeError:
+                  continue
+              if "__arm64_sys_reboot" not in s:
+                  continue
+              for m_kp in re.finditer(r'struct\s+kprobe\s+([A-Za-z0-9_]+)\s*=\s*\{[^}]*?__arm64_sys_reboot', s, re.S):
+                  reboot_kp_names.add(m_kp.group(1))
+              for m_assign in re.finditer(r'([A-Za-z0-9_]+)\.symbol_name\s*=\s*"__arm64_sys_reboot"', s):
+                  reboot_kp_names.add(m_assign.group(1))
+          if not reboot_kp_names:
+              for p in all_files:
+                  try:
+                      s = p.read_text()
+                  except UnicodeDecodeError:
+                      continue
+                  if "__arm64_sys_reboot" in s and "register_kprobe" in s:
+                      for m_reg in re.finditer(r'register_kprobe\s*\(\s*&([A-Za-z0-9_]+)\s*\)', s):
+                          if "reboot" in m_reg.group(1).lower():
+                              reboot_kp_names.add(m_reg.group(1))
+          print("Detected reboot kprobe struct names:", reboot_kp_names)
+          if reboot_kp_names:
+              for p in all_files:
+                  try:
+                      s = p.read_text()
+                  except UnicodeDecodeError:
+                      continue
+                  changed = False
+                  for kp_name in reboot_kp_names:
+                      if re.search(r'register_kprobe\s*\(\s*&' + re.escape(kp_name) + r'\s*\)', s):
+                          changed = True
+                          break
+                  if not changed:
+                      continue
+                  if "KSU_REGISTER_REBOOT_KPROBE" not in s:
+                      lines = s.splitlines(keepends=True)
+                      last_inc = 0
+                      for idx, line in enumerate(lines):
+                          if line.lstrip().startswith("#include"):
+                              last_inc = idx + 1
+                      helper = (
+                          "\n#include <linux/kprobes.h>\n"
+                          "#ifdef CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT\n"
+                          "static inline int ksu_samsung_noop_reboot_kprobe(struct kprobe *kp)\n"
+                          "{\n"
+                          "    (void)kp;\n"
+                          "    pr_info(\"ksu: Samsung NO_PATCH_TEXT - skipping __arm64_sys_reboot kprobe\\n\");\n"
+                          "    return 0;\n"
+                          "}\n"
+                          "static inline void ksu_samsung_noop_unregister_kprobe(struct kprobe *kp)\n"
+                          "{\n"
+                          "    (void)kp;\n"
+                          "}\n"
+                          "#define KSU_REGISTER_REBOOT_KPROBE(kp) ksu_samsung_noop_reboot_kprobe(kp)\n"
+                          "#define KSU_UNREGISTER_REBOOT_KPROBE(kp) ksu_samsung_noop_unregister_kprobe(kp)\n"
+                          "#else\n"
+                          "#define KSU_REGISTER_REBOOT_KPROBE(kp) register_kprobe(kp)\n"
+                          "#define KSU_UNREGISTER_REBOOT_KPROBE(kp) unregister_kprobe(kp)\n"
+                          "#endif\n"
+                      )
+                      lines.insert(last_inc, helper)
+                      s = "".join(lines)
+                  for kp_name in reboot_kp_names:
+                      s = re.sub(
+                          r'register_kprobe\s*\(\s*&' + re.escape(kp_name) + r'\s*\)',
+                          f'KSU_REGISTER_REBOOT_KPROBE(&{kp_name})',
+                          s
+                      )
+                      s = re.sub(
+                          r'unregister_kprobe\s*\(\s*&' + re.escape(kp_name) + r'\s*\)',
+                          f'KSU_UNREGISTER_REBOOT_KPROBE(&{kp_name})',
+                          s
+                      )
+                  p.write_text(s)
+                  print(f"patched targeted reboot kprobe no-op in {p}")
+
           kb = root / "Kbuild"
           s = kb.read_text()
           if "ksu_compat_5_4.h" not in s:
@@ -615,7 +697,7 @@ jobs:
               s += "ccflags-$(CONFIG_KSU_SAMSUNG_RKP) += -DCONFIG_KSU_SAMSUNG_RKP\n"
               s += "ccflags-$(CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT) += -DCONFIG_KSU_SAMSUNG_NO_PATCH_TEXT\n"
           kb.write_text(s)
-          print("5.4 compatibility patches applied (including Samsung KDP/RKP/NO_PATCH_TEXT ccflags)")
+          print("5.4 compatibility patches applied (including Samsung KDP/RKP/NO_PATCH_TEXT ccflags and reboot kprobe guard)")
           PY
 
       - name: Quiet CC_VERSION_TEXT pipe noise
