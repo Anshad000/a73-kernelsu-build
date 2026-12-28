@@ -606,46 +606,36 @@ jobs:
               ap.write_text(s)
               print("app_profile stage markers applied")
 
-          # Disable __arm64_sys_reboot kprobe on Samsung NO_PATCH_TEXT builds
-          # to avoid RKP/KDP IABT at __arm64_sys_reboot+0x0
+          # Robustly guard __arm64_sys_reboot kprobe on Samsung NO_PATCH_TEXT builds
           import re
-          reboot_kp_names = set()
           all_files = list(root.rglob("*.c")) + list(root.rglob("*.h"))
+          reboot_files = []
           for p in all_files:
               try:
                   s = p.read_text()
               except UnicodeDecodeError:
                   continue
-              if "__arm64_sys_reboot" not in s:
-                  continue
-              for m_kp in re.finditer(r'struct\s+kprobe\s+([A-Za-z0-9_]+)\s*=\s*\{[^}]*?__arm64_sys_reboot', s, re.S):
-                  reboot_kp_names.add(m_kp.group(1))
-              for m_assign in re.finditer(r'([A-Za-z0-9_]+)\.symbol_name\s*=\s*"__arm64_sys_reboot"', s):
-                  reboot_kp_names.add(m_assign.group(1))
-          if not reboot_kp_names:
+              if "__arm64_sys_reboot" in s:
+                  reboot_files.append((p, s))
+                  print(f"=== Found __arm64_sys_reboot in {p} ===")
+                  lines = s.splitlines()
+                  for idx, line in enumerate(lines):
+                      if "__arm64_sys_reboot" in line:
+                          start = max(0, idx - 8)
+                          end = min(len(lines), idx + 12)
+                          for j in range(start, end):
+                              print(f"  {j+1}: {lines[j]}")
+          if not reboot_files:
               for p in all_files:
                   try:
                       s = p.read_text()
                   except UnicodeDecodeError:
                       continue
-                  if "__arm64_sys_reboot" in s and "register_kprobe" in s:
-                      for m_reg in re.finditer(r'register_kprobe\s*\(\s*&([A-Za-z0-9_]+)\s*\)', s):
-                          if "reboot" in m_reg.group(1).lower():
-                              reboot_kp_names.add(m_reg.group(1))
-          print("Detected reboot kprobe struct names:", reboot_kp_names)
-          if reboot_kp_names:
-              for p in all_files:
-                  try:
-                      s = p.read_text()
-                  except UnicodeDecodeError:
-                      continue
-                  changed = False
-                  for kp_name in reboot_kp_names:
-                      if re.search(r'register_kprobe\s*\(\s*&' + re.escape(kp_name) + r'\s*\)', s):
-                          changed = True
-                          break
-                  if not changed:
-                      continue
+                  if "reboot" in s.lower() and "register_kprobe" in s:
+                      reboot_files.append((p, s))
+                      print(f"=== Fallback: found reboot+register_kprobe in {p} ===")
+          if reboot_files:
+              for p, s in reboot_files:
                   if "KSU_REGISTER_REBOOT_KPROBE" not in s:
                       lines = s.splitlines(keepends=True)
                       last_inc = 0
@@ -674,19 +664,31 @@ jobs:
                       )
                       lines.insert(last_inc, helper)
                       s = "".join(lines)
-                  for kp_name in reboot_kp_names:
-                      s = re.sub(
-                          r'register_kprobe\s*\(\s*&' + re.escape(kp_name) + r'\s*\)',
-                          f'KSU_REGISTER_REBOOT_KPROBE(&{kp_name})',
-                          s
-                      )
-                      s = re.sub(
-                          r'unregister_kprobe\s*\(\s*&' + re.escape(kp_name) + r'\s*\)',
-                          f'KSU_UNREGISTER_REBOOT_KPROBE(&{kp_name})',
-                          s
-                      )
+                  vars_to_guard = set()
+                  for m in re.finditer(r'register_kprobe\s*\(\s*&([A-Za-z0-9_]+)\s*\)', s):
+                      v = m.group(1)
+                      if "reboot" in v.lower() or "reboot" in p.name.lower():
+                          vars_to_guard.add(v)
+                      else:
+                          i_rb = s.find("__arm64_sys_reboot")
+                          i_v = s.find(v)
+                          if i_rb != -1 and i_v != -1 and abs(i_rb - i_v) < 4000:
+                              vars_to_guard.add(v)
+                          elif "__arm64_sys_reboot" in s and len(re.findall(r'register_kprobe\s*\(', s)) == 1:
+                              vars_to_guard.add(v)
+                  if not vars_to_guard:
+                      for m in re.finditer(r'register_kprobe\s*\(\s*&([A-Za-z0-9_]+)\s*\)', s):
+                          vars_to_guard.add(m.group(1))
+                  print(f"Guarding kprobe vars in {p}: {vars_to_guard}")
+                  for v in vars_to_guard:
+                      s = re.sub(r'register_kprobe\s*\(\s*&' + re.escape(v) + r'\s*\)',
+                                 f'KSU_REGISTER_REBOOT_KPROBE(&{v})', s)
+                      s = re.sub(r'unregister_kprobe\s*\(\s*&' + re.escape(v) + r'\s*\)',
+                                 f'KSU_UNREGISTER_REBOOT_KPROBE(&{v})', s)
                   p.write_text(s)
-                  print(f"patched targeted reboot kprobe no-op in {p}")
+                  print(f"patched reboot kprobe guard in {p}")
+          else:
+              print("WARNING: No file containing __arm64_sys_reboot found; check symbol naming")
 
           kb = root / "Kbuild"
           s = kb.read_text()
@@ -697,7 +699,7 @@ jobs:
               s += "ccflags-$(CONFIG_KSU_SAMSUNG_RKP) += -DCONFIG_KSU_SAMSUNG_RKP\n"
               s += "ccflags-$(CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT) += -DCONFIG_KSU_SAMSUNG_NO_PATCH_TEXT\n"
           kb.write_text(s)
-          print("5.4 compatibility patches applied (including Samsung KDP/RKP/NO_PATCH_TEXT ccflags and reboot kprobe guard)")
+          print("5.4 compatibility patches applied (including Samsung KDP/RKP/NO_PATCH_TEXT ccflags and robust reboot kprobe guard)")
           PY
 
       - name: Quiet CC_VERSION_TEXT pipe noise
