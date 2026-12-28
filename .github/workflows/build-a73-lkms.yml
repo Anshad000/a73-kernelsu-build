@@ -686,44 +686,67 @@ jobs:
           else:
               print("WARNING: No candidate .c file found for reboot kprobe guard")
 
-          # --- Broad SELinux context fix across ALL files (including Kbuild/Makefile) ---
+          # --- Fix SELinux contexts by patching the macro VALUES ---
+          # Strings u:r:ksu:s0 / u:object_r:ksu_file:s0 are assembled from:
+          #   #define KERNEL_SU_DOMAIN "ksu"
+          #   #define KERNEL_SU_FILE "ksu_file"
+          #   #define KERNEL_SU_CONTEXT "u:r:" KERNEL_SU_DOMAIN ":s0"
+          #   #define KSU_FILE_CONTEXT "u:object_r:" KERNEL_SU_FILE ":s0"
+          # So we change the macro values, not the assembled strings.
           selinux_patched = 0
-          selinux_found_locations = []
-          for p in root.rglob("*"):
-              if not p.is_file():
-                  continue
+          selinux_debug = []
+          for p in list(root.rglob("*.h")) + list(root.rglob("*.c")):
               try:
                   s = p.read_text()
               except (UnicodeDecodeError, OSError):
                   continue
-              if ("u:r:ksu:s0" in s) or ("u:object_r:ksu_file:s0" in s):
-                  selinux_found_locations.append(str(p))
-              s2 = s
-              s2 = s2.replace('"u:r:ksu:s0"', '"u:r:init:s0"')
-              s2 = s2.replace('"u:object_r:ksu_file:s0"', '"u:object_r:system_file:s0"')
-              s2 = s2.replace('u:r:ksu:s0', 'u:r:init:s0')
-              s2 = s2.replace('u:object_r:ksu_file:s0', 'u:object_r:system_file:s0')
-              if s2 != s:
-                  p.write_text(s2)
-                  print(f"SELinux: replaced in {p}")
-                  selinux_patched += 1
-          print(f"SELinux: original strings found in: {selinux_found_locations}")
-          print(f"SELinux: patched in {selinux_patched} files")
+              new_s = s
 
-          # Dump where KERNEL_SU_CONTEXT / ksu_file context is defined, for debugging
-          for p in root.rglob("*.h"):
-              try:
-                  s = p.read_text()
-              except (UnicodeDecodeError, OSError):
-                  continue
-              for line in s.splitlines():
-                  if "KERNEL_SU_CONTEXT" in line and ("#define" in line or "static" in line):
-                      print(f"SELinux: def in {p}: {line.strip()}")
-                  if "ksu_file" in line.lower() and ("#define" in line or "static" in line or "const" in line):
-                      print(f"SELinux: ksu_file def in {p}: {line.strip()}")
+              # KERNEL_SU_DOMAIN "<anything>" -> "init"
+              m_dom = re.search(r'(#define\s+KERNEL_SU_DOMAIN\s+)"([^"]*)"', new_s)
+              if m_dom:
+                  selinux_debug.append(f"{p}: KERNEL_SU_DOMAIN was '{m_dom.group(2)}' -> 'init'")
+                  new_s = re.sub(
+                      r'(#define\s+KERNEL_SU_DOMAIN\s+)"[^"]*"',
+                      r'\1"init"',
+                      new_s,
+                  )
+
+              # KERNEL_SU_FILE "ksu_file" -> "system_file"
+              m_file = re.search(r'(#define\s+KERNEL_SU_FILE\s+)"([^"]*)"', new_s)
+              if m_file:
+                  selinux_debug.append(f"{p}: KERNEL_SU_FILE was '{m_file.group(2)}' -> 'system_file'")
+                  new_s = re.sub(
+                      r'(#define\s+KERNEL_SU_FILE\s+)"[^"]*"',
+                      r'\1"system_file"',
+                      new_s,
+                  )
+
+              # Also handle KERNEL_SU_CONTEXT / KSU_FILE_CONTEXT if defined as full strings
+              if re.search(r'#define\s+KERNEL_SU_CONTEXT\s+"u:r:ksu:s0"', new_s):
+                  new_s = re.sub(
+                      r'(#define\s+KERNEL_SU_CONTEXT\s+)"u:r:ksu:s0"',
+                      r'\1"u:r:init:s0"',
+                      new_s,
+                  )
+                  selinux_debug.append(f"{p}: KERNEL_SU_CONTEXT literal replaced")
+              if re.search(r'#define\s+KSU_FILE_CONTEXT\s+"u:object_r:ksu_file:s0"', new_s):
+                  new_s = re.sub(
+                      r'(#define\s+KSU_FILE_CONTEXT\s+)"u:object_r:ksu_file:s0"',
+                      r'\1"u:object_r:system_file:s0"',
+                      new_s,
+                  )
+                  selinux_debug.append(f"{p}: KSU_FILE_CONTEXT literal replaced")
+
+              if new_s != s:
+                  p.write_text(new_s)
+                  selinux_patched += 1
+                  print(f"SELinux: patched {p}")
+          print(f"SELinux: macro patched in {selinux_patched} files")
+          for d in selinux_debug:
+              print(f"SELinux: {d}")
 
           # --- Force-accept me.weishu.kernelsu as manager ---
-          # Patch the is_manager_apk() function definition to return true for me.weishu.kernelsu
           mgr_patched = 0
           for p in list(root.rglob("*.c")):
               try:
@@ -731,7 +754,6 @@ jobs:
               except UnicodeDecodeError:
                   continue
               if "bool is_manager_apk" in s and "{" in s:
-                  # Look for the function definition
                   pat = re.compile(
                       r'(bool\s+is_manager_apk\s*\(\s*(?:const\s+)?char\s*\*\s*(\w+)\s*\)\s*\n?\s*\{)'
                   )
@@ -745,7 +767,7 @@ jobs:
                           print(f"Manager: patched is_manager_apk in {p} (param={param})")
                           mgr_patched += 1
                   else:
-                      print(f"Manager: is_manager_apk found in {p} but pattern didn't match - showing lines:")
+                      print(f"Manager: is_manager_apk found in {p} but pattern didn't match:")
                       for line in s.splitlines():
                           if "is_manager_apk" in line:
                               print(f"  {line.strip()}")
@@ -762,7 +784,7 @@ jobs:
               s += "ccflags-$(CONFIG_KSU_SAMSUNG_RKP) += -DCONFIG_KSU_SAMSUNG_RKP\n"
               s += "ccflags-$(CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT) += -DCONFIG_KSU_SAMSUNG_NO_PATCH_TEXT\n"
           kb.write_text(s)
-          print("5.4 compatibility patches applied (Samsung KDP/RKP/NO_PATCH_TEXT ccflags, reboot kprobe guard, SELinux contexts, manager accept)")
+          print("5.4 compatibility patches applied (Samsung KDP/RKP/NO_PATCH_TEXT ccflags, reboot kprobe guard, SELinux macro contexts, manager accept)")
           PY
 
       - name: Quiet CC_VERSION_TEXT pipe noise
