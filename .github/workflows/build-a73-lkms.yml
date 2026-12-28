@@ -652,7 +652,7 @@ jobs:
                           vars_to_guard.add(v)
                   for m in re.finditer(r'([A-Za-z0-9_]+)\.symbol_name\s*=\s*(REBOOT_SYMBOL|"__arm64_sys_reboot")', s):
                       vars_to_guard.add(m.group(1))
-                  all_regs = re.findall(r'register_kprobe\s*\(\s*&([A-Za-z0-9_]+)\s*\)', s)
+                  all_regs = re.findall(r'(?<![A-Za-z0-9_])register_kprobe\s*\(\s*&([A-Za-z0-9_]+)\s*\)', s)
                   if not vars_to_guard and len(all_regs) == 1:
                       vars_to_guard.update(all_regs)
                   elif not vars_to_guard:
@@ -691,9 +691,9 @@ jobs:
                       lines.insert(last_inc, helper)
                       s = "".join(lines)
                   for v in vars_to_guard:
-                      s = re.sub(r'register_kprobe\s*\(\s*&' + re.escape(v) + r'\s*\)',
+                      s = re.sub(r'(?<![A-Za-z0-9_])register_kprobe\s*\(\s*&' + re.escape(v) + r'\s*\)',
                                  f'KSU_REGISTER_REBOOT_KPROBE(&{v})', s)
-                      s = re.sub(r'unregister_kprobe\s*\(\s*&' + re.escape(v) + r'\s*\)',
+                      s = re.sub(r'(?<![A-Za-z0-9_])unregister_kprobe\s*\(\s*&' + re.escape(v) + r'\s*\)',
                                  f'KSU_UNREGISTER_REBOOT_KPROBE(&{v})', s)
                   p.write_text(s)
                   print(f"patched reboot kprobe guard in {p}")
