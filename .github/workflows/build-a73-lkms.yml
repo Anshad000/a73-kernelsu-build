@@ -606,36 +606,62 @@ jobs:
               ap.write_text(s)
               print("app_profile stage markers applied")
 
-          # Robustly guard __arm64_sys_reboot kprobe on Samsung NO_PATCH_TEXT builds
+          # Robustly guard REBOOT_SYMBOL / __arm64_sys_reboot kprobe on Samsung NO_PATCH_TEXT builds
           import re
           all_files = list(root.rglob("*.c")) + list(root.rglob("*.h"))
-          reboot_files = []
+          candidates = []
           for p in all_files:
               try:
                   s = p.read_text()
               except UnicodeDecodeError:
                   continue
-              if "__arm64_sys_reboot" in s:
-                  reboot_files.append((p, s))
-                  print(f"=== Found __arm64_sys_reboot in {p} ===")
+              has_reg = ("register_kprobe" in s)
+              has_sym = ("REBOOT_SYMBOL" in s) or ("__arm64_sys_reboot" in s)
+              if has_sym:
+                  print(f"=== Mention of reboot symbol in {p} (register_kprobe={has_reg}) ===")
                   lines = s.splitlines()
                   for idx, line in enumerate(lines):
-                      if "__arm64_sys_reboot" in line:
-                          start = max(0, idx - 8)
-                          end = min(len(lines), idx + 12)
+                      if "REBOOT_SYMBOL" in line or "__arm64_sys_reboot" in line or "register_kprobe" in line:
+                          start = max(0, idx - 3)
+                          end = min(len(lines), idx + 4)
                           for j in range(start, end):
                               print(f"  {j+1}: {lines[j]}")
-          if not reboot_files:
+              if p.suffix == ".c" and has_reg:
+                  if has_sym or "reboot" in p.name.lower() or "supercall" in p.name.lower():
+                      candidates.append((p, s))
+
+          if not candidates:
               for p in all_files:
+                  if p.suffix != ".c":
+                      continue
                   try:
                       s = p.read_text()
                   except UnicodeDecodeError:
                       continue
-                  if "reboot" in s.lower() and "register_kprobe" in s:
-                      reboot_files.append((p, s))
-                      print(f"=== Fallback: found reboot+register_kprobe in {p} ===")
-          if reboot_files:
-              for p, s in reboot_files:
+                  if "register_kprobe" in s and ("reboot" in s.lower() or "supercall" in s.lower()):
+                      candidates.append((p, s))
+
+          print("Candidate .c files for reboot kprobe guard:", [str(p) for p, _ in candidates])
+
+          if candidates:
+              for p, s in candidates:
+                  vars_to_guard = set()
+                  for m in re.finditer(r'struct\s+kprobe\s+([A-Za-z0-9_]+)\s*=\s*\{([^}]*)\}', s, re.S):
+                      v, body = m.group(1), m.group(2)
+                      if ("REBOOT_SYMBOL" in body) or ("__arm64_sys_reboot" in body) or ("reboot" in v.lower()):
+                          vars_to_guard.add(v)
+                  for m in re.finditer(r'([A-Za-z0-9_]+)\.symbol_name\s*=\s*(REBOOT_SYMBOL|"__arm64_sys_reboot")', s):
+                      vars_to_guard.add(m.group(1))
+                  all_regs = re.findall(r'register_kprobe\s*\(\s*&([A-Za-z0-9_]+)\s*\)', s)
+                  if not vars_to_guard and len(all_regs) == 1:
+                      vars_to_guard.update(all_regs)
+                  elif not vars_to_guard:
+                      for v in all_regs:
+                          if "reboot" in v.lower() or "super" in v.lower() or v.lower() == "kp":
+                              vars_to_guard.add(v)
+                  print(f"Guarding kprobe vars in {p}: {vars_to_guard} (all_regs={all_regs})")
+                  if not vars_to_guard:
+                      continue
                   if "KSU_REGISTER_REBOOT_KPROBE" not in s:
                       lines = s.splitlines(keepends=True)
                       last_inc = 0
@@ -664,22 +690,6 @@ jobs:
                       )
                       lines.insert(last_inc, helper)
                       s = "".join(lines)
-                  vars_to_guard = set()
-                  for m in re.finditer(r'register_kprobe\s*\(\s*&([A-Za-z0-9_]+)\s*\)', s):
-                      v = m.group(1)
-                      if "reboot" in v.lower() or "reboot" in p.name.lower():
-                          vars_to_guard.add(v)
-                      else:
-                          i_rb = s.find("__arm64_sys_reboot")
-                          i_v = s.find(v)
-                          if i_rb != -1 and i_v != -1 and abs(i_rb - i_v) < 4000:
-                              vars_to_guard.add(v)
-                          elif "__arm64_sys_reboot" in s and len(re.findall(r'register_kprobe\s*\(', s)) == 1:
-                              vars_to_guard.add(v)
-                  if not vars_to_guard:
-                      for m in re.finditer(r'register_kprobe\s*\(\s*&([A-Za-z0-9_]+)\s*\)', s):
-                          vars_to_guard.add(m.group(1))
-                  print(f"Guarding kprobe vars in {p}: {vars_to_guard}")
                   for v in vars_to_guard:
                       s = re.sub(r'register_kprobe\s*\(\s*&' + re.escape(v) + r'\s*\)',
                                  f'KSU_REGISTER_REBOOT_KPROBE(&{v})', s)
@@ -688,7 +698,7 @@ jobs:
                   p.write_text(s)
                   print(f"patched reboot kprobe guard in {p}")
           else:
-              print("WARNING: No file containing __arm64_sys_reboot found; check symbol naming")
+              print("WARNING: No candidate .c file found for reboot kprobe guard")
 
           kb = root / "Kbuild"
           s = kb.read_text()
