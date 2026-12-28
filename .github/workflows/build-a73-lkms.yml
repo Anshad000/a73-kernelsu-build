@@ -602,7 +602,6 @@ jobs:
               ap.write_text(s)
               print("app_profile stage markers applied")
 
-          # Robustly guard REBOOT_SYMBOL / __arm64_sys_reboot kprobe
           import re
           all_files = list(root.rglob("*.c")) + list(root.rglob("*.h"))
           candidates = []
@@ -687,61 +686,71 @@ jobs:
           else:
               print("WARNING: No candidate .c file found for reboot kprobe guard")
 
-          # --- Fix SELinux contexts for Samsung ---
+          # --- Broad SELinux context fix across ALL files (including Kbuild/Makefile) ---
           selinux_patched = 0
-          for p in list(root.rglob("*.c")) + list(root.rglob("*.h")):
+          selinux_found_locations = []
+          for p in root.rglob("*"):
+              if not p.is_file():
+                  continue
               try:
                   s = p.read_text()
-              except UnicodeDecodeError:
+              except (UnicodeDecodeError, OSError):
                   continue
-              s2 = s.replace('"u:r:ksu:s0"', '"u:r:init:s0"')
+              if ("u:r:ksu:s0" in s) or ("u:object_r:ksu_file:s0" in s):
+                  selinux_found_locations.append(str(p))
+              s2 = s
+              s2 = s2.replace('"u:r:ksu:s0"', '"u:r:init:s0"')
               s2 = s2.replace('"u:object_r:ksu_file:s0"', '"u:object_r:system_file:s0"')
+              s2 = s2.replace('u:r:ksu:s0', 'u:r:init:s0')
+              s2 = s2.replace('u:object_r:ksu_file:s0', 'u:object_r:system_file:s0')
               if s2 != s:
                   p.write_text(s2)
-                  print(f"SELinux: replaced contexts in {p}")
+                  print(f"SELinux: replaced in {p}")
                   selinux_patched += 1
-          print(f"SELinux: contexts replaced in {selinux_patched} files")
+          print(f"SELinux: original strings found in: {selinux_found_locations}")
+          print(f"SELinux: patched in {selinux_patched} files")
+
+          # Dump where KERNEL_SU_CONTEXT / ksu_file context is defined, for debugging
+          for p in root.rglob("*.h"):
+              try:
+                  s = p.read_text()
+              except (UnicodeDecodeError, OSError):
+                  continue
+              for line in s.splitlines():
+                  if "KERNEL_SU_CONTEXT" in line and ("#define" in line or "static" in line):
+                      print(f"SELinux: def in {p}: {line.strip()}")
+                  if "ksu_file" in line.lower() and ("#define" in line or "static" in line or "const" in line):
+                      print(f"SELinux: ksu_file def in {p}: {line.strip()}")
 
           # --- Force-accept me.weishu.kernelsu as manager ---
+          # Patch the is_manager_apk() function definition to return true for me.weishu.kernelsu
           mgr_patched = 0
           for p in list(root.rglob("*.c")):
               try:
                   s = p.read_text()
               except UnicodeDecodeError:
                   continue
-              if "is_manager" in s and ("base.apk" in s or "search_manager" in s):
-                  if "ksu_force_accept_manager" not in s:
-                      lines = s.splitlines(keepends=True)
-                      last_inc = 0
-                      for idx, line in enumerate(lines):
-                          if line.lstrip().startswith("#include"):
-                              last_inc = idx + 1
-                      helper = (
-                          "\n"
-                          "static inline int ksu_force_accept_manager(const char *path)\n"
-                          "{\n"
-                          "    return path && strstr(path, \"me.weishu.kernelsu\") != NULL;\n"
-                          "}\n"
-                      )
-                      lines.insert(last_inc, helper)
-                      s = "".join(lines)
-                  import re as _re4
-                  patched = False
-                  pat = _re4.compile(
-                      r'(\w*is_manager\w*\s*=\s*)([^;]*?(?:verify_manager_apk|apk_sign|is_valid|check)[^;]*);'
+              if "bool is_manager_apk" in s and "{" in s:
+                  # Look for the function definition
+                  pat = re.compile(
+                      r'(bool\s+is_manager_apk\s*\(\s*(?:const\s+)?char\s*\*\s*(\w+)\s*\)\s*\n?\s*\{)'
                   )
                   m = pat.search(s)
-                  if m and "ksu_force_accept_manager" not in m.group(2):
-                      s = s[:m.start()] + m.group(1) + "(" + m.group(2) + ") || ksu_force_accept_manager(" + "apk_path" + ");" + s[m.end():]
-                      patched = True
-                  if patched:
-                      p.write_text(s)
-                      print(f"Manager: patched is_manager override in {p}")
-                      mgr_patched += 1
+                  if m:
+                      param = m.group(2)
+                      insert = m.group(1) + f"\n    if ({param} && strstr({param}, \"me.weishu.kernelsu\")) return true;\n"
+                      s2 = s[:m.start()] + insert + s[m.end():]
+                      if s2 != s:
+                          p.write_text(s2)
+                          print(f"Manager: patched is_manager_apk in {p} (param={param})")
+                          mgr_patched += 1
                   else:
+                      print(f"Manager: is_manager_apk found in {p} but pattern didn't match - showing lines:")
                       for line in s.splitlines():
-                          if "is_manager" in line and "apk" in line.lower():
-                              print(f"Manager: candidate line in {p}: {line.strip()}")
+                          if "is_manager_apk" in line:
+                              print(f"  {line.strip()}")
+              elif "is_manager_apk" in s:
+                  print(f"Manager: is_manager_apk reference in {p} (no definition)")
           print(f"Manager: patched {mgr_patched} files")
 
           kb = root / "Kbuild"
@@ -915,7 +924,7 @@ jobs:
             exit 1
           fi
           echo "=== KernelSU Samsung config check ==="
-          strings artifacts/kernelsu-android11-5.4.ko | grep -iE "samsung|rkp|kdp|NO_PATCH_TEXT|init:s0" | head -n 30 || true
+          strings artifacts/kernelsu-android11-5.4.ko | grep -iE "samsung|rkp|kdp|NO_PATCH_TEXT|init:s0|system_file" | head -n 40 || true
 
       - name: Upload LKM artifacts
         if: always()
