@@ -718,6 +718,33 @@ jobs:
           else:
               print("WARNING: No candidate .c file found for reboot kprobe guard")
 
+          # --- /proc/ksu_driver fallback for supercall when reboot kprobe is disabled ---
+          sc = root / "supercall" / "supercall.c"
+          sc_s = sc.read_text()
+          if "ksu_driver" not in sc_s:
+              sc_s = sc_s.replace(
+                  "#include <linux/kprobes.h>",
+                  "#include <linux/kprobes.h>\n#include <linux/proc_fs.h>",
+                  1,
+              )
+              sc_s = sc_s.replace(
+                  "    ksu_supercall_dump_commands();\n",
+                  "    ksu_supercall_dump_commands();\n"
+                  "    if (!proc_create(\"ksu_driver\", 0666, NULL, &anon_ksu_fops))\n"
+                  "        pr_err(\"ksu_driver proc_create failed\\n\");\n"
+                  "    else\n"
+                  "        pr_info(\"ksu_driver proc entry created\\n\");\n",
+                  1,
+              )
+              sc_s = sc_s.replace(
+                  "    ksu_supercall_cleanup_state();\n",
+                  "    remove_proc_entry(\"ksu_driver\", NULL);\n"
+                  "    ksu_supercall_cleanup_state();\n",
+                  1,
+              )
+              sc.write_text(sc_s)
+              print("supercall /proc/ksu_driver fallback added")
+
           # --- Fix SELinux contexts by patching the macro VALUES ---
           # Strings u:r:ksu:s0 / u:object_r:ksu_file:s0 are assembled from:
           #   #define KERNEL_SU_DOMAIN "ksu"
@@ -1005,6 +1032,29 @@ jobs:
           git clone --branch v3.2.5 https://github.com/tiann/KernelSU.git kernelsu
           curl -fsSL -o kernelsu-samsung.patch "$RMPATCH_URL"
           (cd kernelsu && git apply ../kernelsu-samsung.patch)
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('kernelsu/userspace/ksud/src/ksucalls.rs')
+          s = p.read_text()
+          old = "        if fd >= 0 { Some(fd) } else { None }"
+          new = (
+              "        if fd >= 0 {\n"
+              "            Some(fd)\n"
+              "        } else {\n"
+              "            let pfd = unsafe {\n"
+              "                libc::open(\n"
+              "                    b\"/proc/ksu_driver\\0\".as_ptr() as *const libc::c_char,\n"
+              "                    libc::O_RDWR | libc::O_CLOEXEC,\n"
+              "                )\n"
+              "            };\n"
+              "            if pfd >= 0 { Some(pfd) } else { None }\n"
+              "        }"
+          )
+          if old not in s:
+              raise SystemExit("ksucalls.rs anchor missing")
+          p.write_text(s.replace(old, new, 1))
+          print("ksucalls.rs /proc/ksu_driver fallback applied")
+          PY
           mkdir -p kernelsu/userspace/ksud/bin/aarch64
           cp artifacts/kernelsu-android11-5.4.ko \
              kernelsu/userspace/ksud/bin/aarch64/android11-5.4_kernelsu.ko
