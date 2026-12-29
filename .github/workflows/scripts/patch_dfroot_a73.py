@@ -377,8 +377,6 @@ def patch_exp_c(path: pathlib.Path) -> None:
         text = "".join(out)
 
     # Pick a vendor library that is big enough to hold the 5.4 module.
-    # On the A73, libstagefrighthw.so is only 0x5e80 bytes, so patching
-    # 208416 bytes into it fails at EOF.
     if "min_size = 220 * 1024" not in text:
         text = replace_once(
             path, text,
@@ -578,9 +576,9 @@ def patch_bootstrap(path: pathlib.Path) -> None:
             text = text.replace(old, new, 1)
             print(f"{path}: patched disable_modules ENOENT fallback")
 
-    if "--kmi" in text:
+    if "--allow-shell" in text:
         path.write_text(text)
-        print(f"{path}: already patched")
+        print(f"{path}: already patched (--allow-shell present)")
         return
 
     text = replace_once(path, text, main_anchor, KSUD_STAGE_HELPER + main_anchor, "stage helper")
@@ -604,7 +602,7 @@ def patch_bootstrap(path: pathlib.Path) -> None:
     new_call = (
         '    stage_ksud_for_late_load();\n'
         '    snprintf(ksud_cmd, sizeof(ksud_cmd), '
-        '"exec %s late-load --package-name \'%s\' --kmi android11-5.4 '
+        '"exec %s late-load --allow-shell --package-name \'%s\' --kmi android11-5.4 '
         '>/data/local/tmp/ksud.log 2>&1", KSUD_STAGE, su_manager);\n'
         '    system("PATH=/system/bin:/vendor/bin; umask 0; '
         'cat /sys/fs/pstore/* > /data/local/tmp/pstore-dump.txt 2>&1; '
@@ -619,7 +617,7 @@ def patch_bootstrap(path: pathlib.Path) -> None:
         '( i=0; while [ $i -lt 300 ]; do sync; i=$((i+1)); sleep 0.2; done ) &");\n'
         '    if (run_ctx(NULL, (char *[]){ "/system/bin/sh", "-c", ksud_cmd, NULL }) == 0) {\n'
     )
-    text = replace_once(path, text, old_call, new_call, "late-load argv")
+    text = replace_once(path, text, old_call, new_call, "late-load argv (with --allow-shell)")
     else_anchor = (
         '    } else {\n'
         '        touch("/dev/dfme2");\n'
