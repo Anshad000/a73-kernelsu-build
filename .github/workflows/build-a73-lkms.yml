@@ -367,8 +367,19 @@ jobs:
                   print("faccessat2 block already guarded or missing:", blk.splitlines()[0])
                   continue
               s = s.replace(blk, wrapped, 1)
+          if "CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT" not in s:
+              s = s.replace(
+                  "        samsung_setresuid_hook_init();\n",
+                  "#ifndef CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT\n        samsung_setresuid_hook_init();\n#endif\n",
+                  1,
+              )
+              s = s.replace(
+                  "        samsung_setresuid_hook_exit();\n",
+                  "#ifndef CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT\n        samsung_setresuid_hook_exit();\n#endif\n",
+                  1,
+              )
           shm.write_text(s)
-          print("syscall_hook_manager faccessat2 guards applied")
+          print("syscall_hook_manager faccessat2 + setresuid guards applied")
 
           (root / "infra" / "seccomp_cache.c").write_text("\n".join([
               "#include <linux/types.h>",
