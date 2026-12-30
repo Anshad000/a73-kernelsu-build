@@ -858,7 +858,7 @@ jobs:
                       "!ksu_is_allow_uid_for_current(",
                   ]:
                       if old_call in s and "TEMPROOT auto-allow" not in s:
-                          s = s.replace(old_call, "false && " + old_call, 1)
+                          s = s.replace(old_call, "false && " + old_call)
                           p.write_text(s)
                           auto_allow_patched += 1
                           auto_allow_hits.append(str(p))
