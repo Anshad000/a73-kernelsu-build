@@ -905,7 +905,6 @@ jobs:
               if "samsung_sucompat_execveat_pre_handler" in s:
                   continue
 
-              # 1. Insert execveat handler functions AFTER the execve pre_handler
               m = re.search(
                   r'(static\s+int\s+samsung_sucompat_execve_pre_handler\s*\([^)]*\)\s*\{[^}]*\})',
                   s
@@ -915,37 +914,37 @@ jobs:
                   continue
               execve_handler_block = m.group(1)
 
-              new_handlers = """
-
-static long __nocfi samsung_sucompat_execveat(const struct pt_regs *regs)
-{
-    struct pt_regs *syscall_regs = (struct pt_regs *)regs;
-    int syscall_nr = syscall_regs->syscallno;
-    long ret;
-
-    syscall_regs->syscallno = SAMSUNG_SUCOMPAT_BYPASS_NR;
-    ret = ksu_hook_execve(__NR_execveat, regs);
-    syscall_regs->syscallno = syscall_nr;
-    return ret;
-}
-
-static int samsung_sucompat_execveat_pre_handler(struct kprobe *probe, struct pt_regs *regs)
-{
-    if (!samsung_sucompat_should_redirect(__NR_execveat))
-        return 0;
-
-    instruction_pointer_set(regs, (unsigned long)samsung_sucompat_execveat);
-    return 1;
-}
-
-static struct kprobe samsung_sucompat_execveat_kprobe = {
-    .pre_handler = samsung_sucompat_execveat_pre_handler,
-};
-"""
+              new_handlers = "\n".join([
+                  "",
+                  "static long __nocfi samsung_sucompat_execveat(const struct pt_regs *regs)",
+                  "{",
+                  "    struct pt_regs *syscall_regs = (struct pt_regs *)regs;",
+                  "    int syscall_nr = syscall_regs->syscallno;",
+                  "    long ret;",
+                  "",
+                  "    syscall_regs->syscallno = SAMSUNG_SUCOMPAT_BYPASS_NR;",
+                  "    ret = ksu_hook_execve(__NR_execveat, regs);",
+                  "    syscall_regs->syscallno = syscall_nr;",
+                  "    return ret;",
+                  "}",
+                  "",
+                  "static int samsung_sucompat_execveat_pre_handler(struct kprobe *probe, struct pt_regs *regs)",
+                  "{",
+                  "    if (!samsung_sucompat_should_redirect(__NR_execveat))",
+                  "        return 0;",
+                  "",
+                  "    instruction_pointer_set(regs, (unsigned long)samsung_sucompat_execveat);",
+                  "    return 1;",
+                  "}",
+                  "",
+                  "static struct kprobe samsung_sucompat_execveat_kprobe = {",
+                  "    .pre_handler = samsung_sucompat_execveat_pre_handler,",
+                  "};",
+                  "",
+              ])
               s = s.replace(execve_handler_block, execve_handler_block + new_handlers, 1)
               print(f"TEMPROOT execveat: inserted handler functions in {p}")
 
-              # 2. Insert the kprobe registration right after the faccessat2 ifdef block
               reg_pat = re.compile(
                   r'(#ifdef\s+__NR_faccessat2\s*\n'
                   r'\s*ret\s*=\s*register_kprobe\s*\(\s*&samsung_sucompat_faccessat2_kprobe\s*\);\s*\n'
@@ -957,13 +956,15 @@ static struct kprobe samsung_sucompat_execveat_kprobe = {
               rm = reg_pat.search(s)
               if rm:
                   insert_after = rm.group(1)
-                  new_reg = """
-    
-    samsung_sucompat_execveat_kprobe.addr = (kprobe_opcode_t *)READ_ONCE(ksu_syscall_table[__NR_execveat]);
-    ret = register_kprobe(&samsung_sucompat_execveat_kprobe);
-    if (ret)
-        goto unregister_statx;
-"""
+                  new_reg = "\n".join([
+                      "",
+                      "",
+                      "    samsung_sucompat_execveat_kprobe.addr = (kprobe_opcode_t *)READ_ONCE(ksu_syscall_table[__NR_execveat]);",
+                      "    ret = register_kprobe(&samsung_sucompat_execveat_kprobe);",
+                      "    if (ret)",
+                      "        goto unregister_statx;",
+                      "",
+                  ])
                   s = s.replace(insert_after, insert_after + new_reg, 1)
                   print(f"TEMPROOT execveat: inserted kprobe registration in {p}")
                   execveat_patched += 1
