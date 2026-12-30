@@ -113,6 +113,17 @@ jobs:
               if s != o:
                   p.write_text(s)
 
+          def patch(path, old, new, label):
+              s = path.read_text()
+              if new in s:
+                  print(path, label, "already patched")
+                  return
+              if old not in s:
+                  print(path, label, "ANCHOR NOT FOUND")
+                  raise SystemExit(1)
+              path.write_text(s.replace(old, new, 1))
+              print(path, label, "patched")
+
           fw = root / "infra" / "file_wrapper.c"
           s = fw.read_text()
           old = "\n".join([
@@ -707,9 +718,10 @@ jobs:
           else:
               print("WARNING: No candidate .c file found for reboot kprobe guard")
 
+          # --- /proc/ksu_driver fallback for supercall when reboot kprobe is disabled ---
           sc = root / "supercall" / "supercall.c"
           sc_s = sc.read_text()
-          if "ksu_driver" not in sc_s:
+          if "proc_create" not in sc_s:
               sc_s = sc_s.replace(
                   "#include <linux/kprobes.h>",
                   "#include <linux/kprobes.h>\n#include <linux/proc_fs.h>",
@@ -733,6 +745,7 @@ jobs:
               sc.write_text(sc_s)
               print("supercall /proc/ksu_driver fallback added")
 
+          # --- Fix SELinux contexts by patching the macro VALUES ---
           selinux_patched = 0
           selinux_debug = []
           for p in list(root.rglob("*.h")) + list(root.rglob("*.c")):
@@ -783,6 +796,7 @@ jobs:
           for d in selinux_debug:
               print(f"SELinux: {d}")
 
+          # --- Force-accept me.weishu.kernelsu as manager ---
           mgr_patched = 0
           for p in list(root.rglob("*.c")):
               try:
@@ -811,6 +825,7 @@ jobs:
                   print(f"Manager: is_manager_apk reference in {p} (no definition)")
           print(f"Manager: patched {mgr_patched} files")
 
+          # --- TEMPROOT: auto-allow su for all UIDs (bypass allowlist) ---
           auto_allow_patched = 0
           auto_allow_hits = []
 
@@ -855,6 +870,7 @@ jobs:
               print("WARNING: auto-allow patch matched 0 files. "
                     "Check kernel/allowlist.c for the actual function name in v3.2.5.")
 
+          # --- TEMPROOT: bypass ONLY the UID check in samsung_sucompat_should_redirect ---
           s_redirect_patched = 0
           for p in list(root.rglob("*.c")) + list(root.rglob("*.h")):
               try:
@@ -879,6 +895,7 @@ jobs:
           else:
               print(f"TEMPROOT: uid-allow patched in {s_redirect_patched} file(s)")
 
+          # --- TEMPROOT: add execveat kprobe so Termux/Shizuku can launch su via execveat ---
           execveat_patched = 0
           for p in root.rglob("syscall_hook_manager.c"):
               try:
@@ -903,22 +920,16 @@ jobs:
                   "{",
                   "    struct pt_regs *syscall_regs = (struct pt_regs *)regs;",
                   "    int syscall_nr = syscall_regs->syscallno;",
-                  "    unsigned long saved0, saved1, saved2;",
+                  "    unsigned long saved0 = syscall_regs->regs[0];",
+                  "    unsigned long saved1 = syscall_regs->regs[1];",
+                  "    unsigned long saved2 = syscall_regs->regs[2];",
                   "    long ret;",
                   "",
                   "    syscall_regs->syscallno = SAMSUNG_SUCOMPAT_BYPASS_NR;",
-                  "",
-                  "    /* execveat(dirfd, pathname, argv, envp, flags) -> shift registers to look like execve(pathname, argv, envp) */",
-                  "    saved0 = syscall_regs->regs[0];",
-                  "    saved1 = syscall_regs->regs[1];",
-                  "    saved2 = syscall_regs->regs[2];",
-                  "",
                   "    syscall_regs->regs[0] = saved1;",
                   "    syscall_regs->regs[1] = saved2;",
                   "    syscall_regs->regs[2] = syscall_regs->regs[3];",
-                  "",
                   "    ret = ksu_hook_execve(__NR_execve, regs);",
-                  "",
                   "    syscall_regs->regs[0] = saved0;",
                   "    syscall_regs->regs[1] = saved1;",
                   "    syscall_regs->regs[2] = saved2;",
@@ -986,7 +997,7 @@ jobs:
               s += "ccflags-$(CONFIG_KSU_SAMSUNG_RKP) += -DCONFIG_KSU_SAMSUNG_RKP\n"
               s += "ccflags-$(CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT) += -DCONFIG_KSU_SAMSUNG_NO_PATCH_TEXT\n"
           kb.write_text(s)
-          print("5.4 compatibility patches applied (Samsung KDP/RKP/NO_PATCH_TEXT ccflags, reboot kprobe guard, SELinux macro contexts, manager accept, TEMPROOT auto-allow, TEMPROOT uid-allow redirect, TEMPROOT execveat with register shift)")
+          print("5.4 compatibility patches applied (Samsung KDP/RKP/NO_PATCH_TEXT ccflags, reboot kprobe guard, SELinux macro contexts, manager accept, TEMPROOT auto-allow, TEMPROOT uid-allow redirect, TEMPROOT execveat)")
           PY
 
       - name: Quiet CC_VERSION_TEXT pipe noise
