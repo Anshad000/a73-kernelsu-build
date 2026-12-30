@@ -746,12 +746,6 @@ jobs:
               print("supercall /proc/ksu_driver fallback added")
 
           # --- Fix SELinux contexts by patching the macro VALUES ---
-          # Strings u:r:ksu:s0 / u:object_r:ksu_file:s0 are assembled from:
-          #   #define KERNEL_SU_DOMAIN "ksu"
-          #   #define KERNEL_SU_FILE "ksu_file"
-          #   #define KERNEL_SU_CONTEXT "u:r:" KERNEL_SU_DOMAIN ":s0"
-          #   #define KSU_FILE_CONTEXT "u:object_r:" KERNEL_SU_FILE ":s0"
-          # So we change the macro values, not the assembled strings.
           selinux_patched = 0
           selinux_debug = []
           for p in list(root.rglob("*.h")) + list(root.rglob("*.c")):
@@ -761,7 +755,6 @@ jobs:
                   continue
               new_s = s
 
-              # KERNEL_SU_DOMAIN "<anything>" -> "init"
               m_dom = re.search(r'(#define\s+KERNEL_SU_DOMAIN\s+)"([^"]*)"', new_s)
               if m_dom:
                   selinux_debug.append(f"{p}: KERNEL_SU_DOMAIN was '{m_dom.group(2)}' -> 'init'")
@@ -771,7 +764,6 @@ jobs:
                       new_s,
                   )
 
-              # KERNEL_SU_FILE "ksu_file" -> "system_file"
               m_file = re.search(r'(#define\s+KERNEL_SU_FILE\s+)"([^"]*)"', new_s)
               if m_file:
                   selinux_debug.append(f"{p}: KERNEL_SU_FILE was '{m_file.group(2)}' -> 'system_file'")
@@ -781,7 +773,6 @@ jobs:
                       new_s,
                   )
 
-              # Also handle KERNEL_SU_CONTEXT / KSU_FILE_CONTEXT if defined as full strings
               if re.search(r'#define\s+KERNEL_SU_CONTEXT\s+"u:r:ksu:s0"', new_s):
                   new_s = re.sub(
                       r'(#define\s+KERNEL_SU_CONTEXT\s+)"u:r:ksu:s0"',
@@ -834,6 +825,51 @@ jobs:
                   print(f"Manager: is_manager_apk reference in {p} (no definition)")
           print(f"Manager: patched {mgr_patched} files")
 
+          # --- TEMPROOT: auto-allow su for all UIDs (bypass allowlist) ---
+          auto_allow_patched = 0
+          auto_allow_hits = []
+
+          for p in root.rglob("*.c"):
+              try:
+                  s = p.read_text()
+              except UnicodeDecodeError:
+                  continue
+              for pat in [
+                  r'(bool\s+ksu_is_allow_uid\s*\(\s*uid_t\s+\w+\s*\)\s*\{)',
+                  r'(bool\s+ksu_allowlist_is_allowed\s*\(\s*uid_t\s+\w+\s*\)\s*\{)',
+                  r'(static\s+bool\s+is_uid_allowed\s*\(\s*uid_t\s+\w+\s*\)\s*\{)',
+                  r'(bool\s+ksu_is_allow_uid_for_current\s*\(\s*[^)]*\)\s*\{)',
+              ]:
+                  m = re.search(pat, s)
+                  if m and "TEMPROOT auto-allow" not in s:
+                      s = s[:m.end()] + "\n    return true; /* TEMPROOT auto-allow all su */\n" + s[m.end():]
+                      p.write_text(s)
+                      auto_allow_patched += 1
+                      auto_allow_hits.append(str(p))
+                      print(f"Auto-allow: patched {p}")
+                      break
+
+          if auto_allow_patched == 0:
+              for p in root.rglob("sucompat.c"):
+                  s = p.read_text()
+                  for old_call in [
+                      "!ksu_is_allow_uid(",
+                      "!ksu_allowlist_is_allowed(",
+                      "!ksu_is_allow_uid_for_current(",
+                  ]:
+                      if old_call in s and "TEMPROOT auto-allow" not in s:
+                          s = s.replace(old_call, "false && " + old_call, 1)
+                          p.write_text(s)
+                          auto_allow_patched += 1
+                          auto_allow_hits.append(str(p))
+                          print(f"Auto-allow: bypassed at call site in {p}")
+                          break
+
+          print(f"Auto-allow: patched {auto_allow_patched} file(s): {auto_allow_hits}")
+          if auto_allow_patched == 0:
+              print("WARNING: auto-allow patch matched 0 files. "
+                    "Check kernel/allowlist.c for the actual function name in v3.2.5.")
+
           kb = root / "Kbuild"
           s = kb.read_text()
           if "ksu_compat_5_4.h" not in s:
@@ -843,7 +879,7 @@ jobs:
               s += "ccflags-$(CONFIG_KSU_SAMSUNG_RKP) += -DCONFIG_KSU_SAMSUNG_RKP\n"
               s += "ccflags-$(CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT) += -DCONFIG_KSU_SAMSUNG_NO_PATCH_TEXT\n"
           kb.write_text(s)
-          print("5.4 compatibility patches applied (Samsung KDP/RKP/NO_PATCH_TEXT ccflags, reboot kprobe guard, SELinux macro contexts, manager accept)")
+          print("5.4 compatibility patches applied (Samsung KDP/RKP/NO_PATCH_TEXT ccflags, reboot kprobe guard, SELinux macro contexts, manager accept, TEMPROOT auto-allow)")
           PY
 
       - name: Quiet CC_VERSION_TEXT pipe noise
