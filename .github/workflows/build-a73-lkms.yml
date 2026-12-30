@@ -871,10 +871,6 @@ jobs:
                     "Check kernel/allowlist.c for the actual function name in v3.2.5.")
 
           # --- TEMPROOT: bypass ONLY the UID check in samsung_sucompat_should_redirect ---
-          # Keep the anti-recursion guard intact (the syscallno == SAMSUNG_SUCOMPAT_BYPASS_NR
-          # check). Replacing the entire function body caused infinite recursion when the
-          # sucompat handler's own internal faccessat2/statx calls re-fired the kprobe,
-          # which led to stack overflow → kernel panic → reboot right after su daemon started.
           s_redirect_patched = 0
           for p in list(root.rglob("*.c")) + list(root.rglob("*.h")):
               try:
@@ -899,6 +895,89 @@ jobs:
           else:
               print(f"TEMPROOT: uid-allow patched in {s_redirect_patched} file(s)")
 
+          # --- TEMPROOT: add execveat kprobe so Termux/Shizuku can launch su via execveat ---
+          execveat_patched = 0
+          for p in root.rglob("syscall_hook_manager.c"):
+              try:
+                  s = p.read_text()
+              except UnicodeDecodeError:
+                  continue
+              if "samsung_sucompat_execveat_pre_handler" in s:
+                  continue
+
+              # 1. Insert execveat handler functions AFTER the execve pre_handler
+              m = re.search(
+                  r'(static\s+int\s+samsung_sucompat_execve_pre_handler\s*\([^)]*\)\s*\{[^}]*\})',
+                  s
+              )
+              if not m:
+                  print(f"TEMPROOT execveat: execve_pre_handler anchor not found in {p}")
+                  continue
+              execve_handler_block = m.group(1)
+
+              new_handlers = """
+
+static long __nocfi samsung_sucompat_execveat(const struct pt_regs *regs)
+{
+    struct pt_regs *syscall_regs = (struct pt_regs *)regs;
+    int syscall_nr = syscall_regs->syscallno;
+    long ret;
+
+    syscall_regs->syscallno = SAMSUNG_SUCOMPAT_BYPASS_NR;
+    ret = ksu_hook_execve(__NR_execveat, regs);
+    syscall_regs->syscallno = syscall_nr;
+    return ret;
+}
+
+static int samsung_sucompat_execveat_pre_handler(struct kprobe *probe, struct pt_regs *regs)
+{
+    if (!samsung_sucompat_should_redirect(__NR_execveat))
+        return 0;
+
+    instruction_pointer_set(regs, (unsigned long)samsung_sucompat_execveat);
+    return 1;
+}
+
+static struct kprobe samsung_sucompat_execveat_kprobe = {
+    .pre_handler = samsung_sucompat_execveat_pre_handler,
+};
+"""
+              s = s.replace(execve_handler_block, execve_handler_block + new_handlers, 1)
+              print(f"TEMPROOT execveat: inserted handler functions in {p}")
+
+              # 2. Insert the kprobe registration right after the faccessat2 ifdef block
+              reg_pat = re.compile(
+                  r'(#ifdef\s+__NR_faccessat2\s*\n'
+                  r'\s*ret\s*=\s*register_kprobe\s*\(\s*&samsung_sucompat_faccessat2_kprobe\s*\);\s*\n'
+                  r'\s*if\s*\(ret\)\s*\n'
+                  r'\s*goto\s+unregister_statx;\s*\n'
+                  r'\s*#endif)',
+                  re.MULTILINE
+              )
+              rm = reg_pat.search(s)
+              if rm:
+                  insert_after = rm.group(1)
+                  new_reg = """
+    
+    samsung_sucompat_execveat_kprobe.addr = (kprobe_opcode_t *)READ_ONCE(ksu_syscall_table[__NR_execveat]);
+    ret = register_kprobe(&samsung_sucompat_execveat_kprobe);
+    if (ret)
+        goto unregister_statx;
+"""
+                  s = s.replace(insert_after, insert_after + new_reg, 1)
+                  print(f"TEMPROOT execveat: inserted kprobe registration in {p}")
+                  execveat_patched += 1
+              else:
+                  print(f"TEMPROOT execveat: registration anchor not found in {p}")
+
+              p.write_text(s)
+
+          if execveat_patched == 0:
+              print("WARNING: execveat kprobe patch did not match any file. "
+                    "Check syscall_hook_manager.c manually.")
+          else:
+              print(f"TEMPROOT execveat: kprobe support added to {execveat_patched} file(s)")
+
           kb = root / "Kbuild"
           s = kb.read_text()
           if "ksu_compat_5_4.h" not in s:
@@ -908,7 +987,7 @@ jobs:
               s += "ccflags-$(CONFIG_KSU_SAMSUNG_RKP) += -DCONFIG_KSU_SAMSUNG_RKP\n"
               s += "ccflags-$(CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT) += -DCONFIG_KSU_SAMSUNG_NO_PATCH_TEXT\n"
           kb.write_text(s)
-          print("5.4 compatibility patches applied (Samsung KDP/RKP/NO_PATCH_TEXT ccflags, reboot kprobe guard, SELinux macro contexts, manager accept, TEMPROOT auto-allow, TEMPROOT uid-allow redirect)")
+          print("5.4 compatibility patches applied (Samsung KDP/RKP/NO_PATCH_TEXT ccflags, reboot kprobe guard, SELinux macro contexts, manager accept, TEMPROOT auto-allow, TEMPROOT uid-allow redirect, TEMPROOT execveat)")
           PY
 
       - name: Quiet CC_VERSION_TEXT pipe noise
