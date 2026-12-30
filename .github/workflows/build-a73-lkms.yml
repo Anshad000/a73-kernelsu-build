@@ -870,28 +870,34 @@ jobs:
               print("WARNING: auto-allow patch matched 0 files. "
                     "Check kernel/allowlist.c for the actual function name in v3.2.5.")
 
-          # --- TEMPROOT: bypass samsung_sucompat_should_redirect ---
+          # --- TEMPROOT: bypass ONLY the UID check in samsung_sucompat_should_redirect ---
+          # Keep the anti-recursion guard intact (the syscallno == SAMSUNG_SUCOMPAT_BYPASS_NR
+          # check). Replacing the entire function body caused infinite recursion when the
+          # sucompat handler's own internal faccessat2/statx calls re-fired the kprobe,
+          # which led to stack overflow → kernel panic → reboot right after su daemon started.
           s_redirect_patched = 0
           for p in list(root.rglob("*.c")) + list(root.rglob("*.h")):
               try:
                   s = p.read_text()
               except UnicodeDecodeError:
                   continue
-              if "samsung_sucompat_should_redirect" in s and "TEMPROOT always redirect" not in s:
-                  m = re.search(
-                      r'(static\s+bool\s+samsung_sucompat_should_redirect\s*\([^)]*\)\s*\{)',
-                      s,
+              if "samsung_sucompat_should_redirect" in s and "TEMPROOT uid-allow" not in s:
+                  old_ret = re.compile(
+                      r'return\s+ksu_su_compat_enabled\s*&&\s*'
+                      r'ksu_is_allow_uid_for_current\s*\(\s*current_uid\(\)\.val\s*\)\s*;'
                   )
-                  if m:
-                      s = s[:m.end()] + "\n    return true; /* TEMPROOT always redirect */\n" + s[m.end():]
-                      p.write_text(s)
+                  new_ret = 'return ksu_su_compat_enabled; /* TEMPROOT uid-allow: UID check bypassed */'
+                  s_new, n = old_ret.subn(new_ret, s, count=1)
+                  if n > 0:
+                      p.write_text(s_new)
                       s_redirect_patched += 1
-                      print(f"TEMPROOT: patched samsung_sucompat_should_redirect in {p}")
+                      print(f"TEMPROOT: patched UID check in samsung_sucompat_should_redirect in {p}")
 
           if s_redirect_patched == 0:
-              print("WARNING: samsung_sucompat_should_redirect not found or not matched.")
+              print("WARNING: samsung_sucompat_should_redirect return-statement not matched. "
+                    "Check syscall_hook_manager.c for the exact return syntax.")
           else:
-              print(f"TEMPROOT: bypassed samsung_sucompat_should_redirect in {s_redirect_patched} file(s)")
+              print(f"TEMPROOT: uid-allow patched in {s_redirect_patched} file(s)")
 
           kb = root / "Kbuild"
           s = kb.read_text()
@@ -902,7 +908,7 @@ jobs:
               s += "ccflags-$(CONFIG_KSU_SAMSUNG_RKP) += -DCONFIG_KSU_SAMSUNG_RKP\n"
               s += "ccflags-$(CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT) += -DCONFIG_KSU_SAMSUNG_NO_PATCH_TEXT\n"
           kb.write_text(s)
-          print("5.4 compatibility patches applied (Samsung KDP/RKP/NO_PATCH_TEXT ccflags, reboot kprobe guard, SELinux macro contexts, manager accept, TEMPROOT auto-allow, TEMPROOT redirect bypass)")
+          print("5.4 compatibility patches applied (Samsung KDP/RKP/NO_PATCH_TEXT ccflags, reboot kprobe guard, SELinux macro contexts, manager accept, TEMPROOT auto-allow, TEMPROOT uid-allow redirect)")
           PY
 
       - name: Quiet CC_VERSION_TEXT pipe noise
