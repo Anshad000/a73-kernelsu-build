@@ -1305,6 +1305,12 @@ jobs:
               raise SystemExit('ksu.cc scan_driver_fd anchor missing')
           p.write_text(s.replace(old, new, 1))
           print('Patched manager ksu.cc with /proc/ksu_driver fallback')
+
+          g = Path('kernelsu/manager/build.gradle.kts')
+          gs = g.read_text()
+          gs = gs.replace('val managerVersionCode by extra(getVersionCode())', 'val managerVersionCode by extra(32525)', 1)
+          g.write_text(gs)
+          print('Patched managerVersionCode to 32525')
           PY
 
       - name: Setup Java 21
