@@ -1,0 +1,49 @@
+name: Build ReZygisk ZIP for A73 (/proc/ksu_driver)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rezygisk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Clone ReZygisk and patch /proc/ksu_driver fallback
+        run: |
+          git clone --recursive https://github.com/PerformanC/ReZygisk.git rezygisk
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('rezygisk/zygiskd/src/root_impl/kernelsu.c')
+          s = p.read_text()
+          if '#include <fcntl.h>' not in s:
+              s = s.replace('#include <unistd.h>', '#include <unistd.h>\n#include <fcntl.h>', 1)
+          old = '  syscall(SYS_reboot, KSU_INSTALL_MAGIC1, KSU_INSTALL_MAGIC2, 0, (void *)&ksu_fd);\n  if (ksu_fd == -1) {'
+          new = (
+              '  syscall(SYS_reboot, KSU_INSTALL_MAGIC1, KSU_INSTALL_MAGIC2, 0, (void *)&ksu_fd);\n'
+              '  if (ksu_fd == -1) {\n'
+              '    ksu_fd = open("/proc/ksu_driver", O_RDWR | O_CLOEXEC);\n'
+              '  }\n'
+              '  if (ksu_fd == -1) {'
+          )
+          if old not in s:
+              raise SystemExit('ReZygisk kernelsu.c anchor missing')
+          p.write_text(s.replace(old, new, 1))
+          print('Patched ReZygisk kernelsu.c with /proc/ksu_driver fallback')
+          PY
+
+      - name: Build ReZygisk
+        working-directory: rezygisk
+        run: |
+          export NDK_PATH="$ANDROID_NDK_LATEST_HOME"
+          make all -j"$(nproc)"
+          ls -lh build/out/
+
+      - name: Upload ReZygisk release ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: rezygisk-a73-release
+          path: rezygisk/build/out/ReZygisk-*-release.zip
+          if-no-files-found: error
