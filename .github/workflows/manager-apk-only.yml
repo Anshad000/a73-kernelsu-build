@@ -1,0 +1,95 @@
+name: Build KernelSU Manager APK only (reuse ksud)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ksud_run_id:
+        description: "Run ID that contains the ksud-a73-5.4 artifact"
+        required: true
+        default: "53115872194"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  manager:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Download ksud artifact from previous run
+        uses: actions/download-artifact@v4
+        with:
+          name: ksud-a73-5.4
+          path: ksud-artifact
+          run-id: ${{ inputs.ksud_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Clone KernelSU v3.2.5 and patch Manager
+        run: |
+          git clone --depth 1 --branch v3.2.5 https://github.com/tiann/KernelSU.git kernelsu
+          mkdir -p kernelsu/manager/app/src/main/jniLibs/arm64-v8a
+          cp ksud-artifact/ksud kernelsu/manager/app/src/main/jniLibs/arm64-v8a/libksud.so
+          chmod +x kernelsu/manager/app/src/main/jniLibs/arm64-v8a/libksud.so
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('kernelsu/manager/app/src/main/cpp/ksu.cc')
+          s = p.read_text()
+          if '#include <fcntl.h>' not in s:
+              s = s.replace('#include <cerrno>', '#include <cerrno>\n#include <fcntl.h>', 1)
+          old = '    if (fd < 0) {\n        fd = scan_driver_fd();\n    }'
+          new = (
+              '    if (fd < 0) {\n'
+              '        fd = scan_driver_fd();\n'
+              '        if (fd < 0) {\n'
+              '            fd = open("/proc/ksu_driver", O_RDWR | O_CLOEXEC);\n'
+              '        }\n'
+              '    }'
+          )
+          if old not in s:
+              raise SystemExit('ksu.cc scan_driver_fd anchor missing')
+          p.write_text(s.replace(old, new, 1))
+          print('Patched manager ksu.cc with /proc/ksu_driver fallback')
+
+          g = Path('kernelsu/manager/build.gradle.kts')
+          gs = g.read_text()
+          gs = gs.replace('val managerVersionCode by extra(getVersionCode())', 'val managerVersionCode by extra(32525)', 1)
+          g.write_text(gs)
+          print('Patched managerVersionCode to 32525')
+          PY
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install Android SDK packages
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMGR="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | head -n 1)"
+          if [ -z "$SDKMGR" ]; then
+            echo "sdkmanager not found under $SDK_ROOT/cmdline-tools"
+            exit 1
+          fi
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+          "$SDKMGR" --install \
+            "platforms;android-37.0" \
+            "build-tools;37.0.0" \
+            "ndk;29.0.14206865" \
+            "cmake;3.22.1"
+
+      - name: Build KernelSU Manager debug APK
+        working-directory: kernelsu/manager
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug --no-daemon
+
+      - name: Upload KernelSU Manager APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernelsu-manager-a73-debug
+          path: kernelsu/manager/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
