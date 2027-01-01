@@ -580,8 +580,14 @@ jobs:
               if end_anchor not in s:
                   raise SystemExit("kernelsu_init end anchor missing")
               end_new = (
+                  "    ksu_sync_selinux_status_permissive();\n"
                   "    ksu_stage_mark(\"99 init done\\n\");\n"
                   "    return 0;\n}\n\nvoid __exit kernelsu_exit(void)"
+              )
+              s = s.replace(
+                  "int __init kernelsu_init(void)",
+                  "extern void ksu_sync_selinux_status_permissive(void);\n\nint __init kernelsu_init(void)",
+                  1,
               )
               s = s.replace(end_anchor, end_new, 1)
               old_kobj = (
@@ -605,6 +611,34 @@ jobs:
                   print("kobject_del block not found; leaving as is")
               initc.write_text(s)
               print("kernelsu init stage markers applied")
+
+          selc = root / "selinux" / "selinux.c"
+          sc_txt = selc.read_text()
+          if "ksu_sync_selinux_status_permissive" not in sc_txt:
+              sc_txt = sc_txt.replace(
+                  '#include "ksu.h"',
+                  '#include "ksu.h"\n#include "infra/symbol_resolver.h"',
+                  1,
+              )
+              sc_txt += (
+                  "\nvoid __nocfi ksu_sync_selinux_status_permissive(void)\n"
+                  "{\n"
+                  "#ifdef CONFIG_SECURITY_SELINUX_DEVELOP\n"
+                  "    typedef void (*selinux_status_update_setenforce_t)(struct selinux_state *, int);\n"
+                  "    selinux_status_update_setenforce_t fn;\n"
+                  "    fn = (selinux_status_update_setenforce_t)ksu_resolve_symbol_for_functable_hook(\n"
+                  "        \"selinux_status_update_setenforce\");\n"
+                  "    if (fn) {\n"
+                  "        fn(&selinux_state, 0);\n"
+                  "        pr_info(\"ksu: synced selinux_status page to permissive\\n\");\n"
+                  "    } else {\n"
+                  "        pr_warn(\"ksu: selinux_status_update_setenforce unavailable\\n\");\n"
+                  "    }\n"
+                  "#endif\n"
+                  "}\n"
+              )
+              selc.write_text(sc_txt)
+              print("selinux.c ksu_sync_selinux_status_permissive added")
 
           ap = root / "policy" / "app_profile.c"
           s = ap.read_text()
