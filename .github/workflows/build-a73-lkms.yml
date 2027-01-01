@@ -1270,12 +1270,22 @@ jobs:
           if-no-files-found: error
 
   manager:
+    needs: ksud
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
+      - name: Download ksud artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ksud-a73-5.4
+          path: ksud-artifact
+
       - name: Clone KernelSU v3.2.5 and patch Manager /proc/ksu_driver fallback
         run: |
           git clone --depth 1 --branch v3.2.5 https://github.com/tiann/KernelSU.git kernelsu
+          mkdir -p kernelsu/manager/app/src/main/jniLibs/arm64-v8a
+          cp ksud-artifact/ksud kernelsu/manager/app/src/main/jniLibs/arm64-v8a/libksud.so
+          chmod +x kernelsu/manager/app/src/main/jniLibs/arm64-v8a/libksud.so
           python3 - <<'PY'
           from pathlib import Path
           p = Path('kernelsu/manager/app/src/main/cpp/ksu.cc')
