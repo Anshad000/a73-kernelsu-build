@@ -56,6 +56,74 @@ jobs:
           gs = gs.replace('val managerVersionCode by extra(getVersionCode())', 'val managerVersionCode by extra(32525)', 1)
           g.write_text(gs)
           print('Patched managerVersionCode to 32525')
+
+          # --- One UI style theme (Material mode default + One UI colors & 26dp rounded cards) ---
+          uim = Path('kernelsu/manager/app/src/main/java/me/weishu/kernelsu/ui/UiMode.kt')
+          us = uim.read_text()
+          us = us.replace('val DEFAULT_VALUE = Miuix.value', 'val DEFAULT_VALUE = Material.value', 1)
+          us = us.replace('staticCompositionLocalOf { UiMode.Miuix }', 'staticCompositionLocalOf { UiMode.Material }', 1)
+          uim.write_text(us)
+
+          mt = Path('kernelsu/manager/app/src/main/java/me/weishu/kernelsu/ui/theme/MaterialTheme.kt')
+          ms = mt.read_text()
+          ms = ms.replace(
+              'import androidx.compose.material3.MotionScheme',
+              'import androidx.compose.foundation.shape.RoundedCornerShape\nimport androidx.compose.material3.MotionScheme\nimport androidx.compose.material3.Shapes\nimport androidx.compose.ui.unit.dp',
+              1,
+          )
+          ms = ms.replace(
+              '    val amoledMode = appSettings.colorMode.isAmoled',
+              '    val amoledMode = appSettings.colorMode.isAmoled || darkTheme',
+              1,
+          )
+          ms = ms.replace(
+              '    val dynamicColor = appSettings.keyColor == 0',
+              '    val oneUiSeed = if (appSettings.keyColor == 0) 0xFF0381FE.toInt() else appSettings.keyColor\n    val dynamicColor = false',
+              1,
+          )
+          ms = ms.replace(
+              'seedColor = Color(appSettings.keyColor),',
+              'seedColor = Color(oneUiSeed),',
+              1,
+          )
+          ms = ms.replace(
+              '    MaterialExpressiveTheme(\n        colorScheme = colorScheme,',
+              '    val oneUiScheme = if (darkTheme) {\n'
+              '        colorScheme.copy(\n'
+              '            primary = Color(0xFF3E91FF),\n'
+              '            onPrimary = Color(0xFFFFFFFF),\n'
+              '            background = Color(0xFF000000),\n'
+              '            surface = Color(0xFF000000),\n'
+              '            surfaceContainer = Color(0xFF17171A),\n'
+              '            surfaceContainerLow = Color(0xFF121215),\n'
+              '            surfaceContainerHigh = Color(0xFF1F1F23),\n'
+              '            surfaceContainerHighest = Color(0xFF28282E),\n'
+              '        )\n'
+              '    } else {\n'
+              '        colorScheme.copy(\n'
+              '            primary = Color(0xFF0381FE),\n'
+              '            onPrimary = Color(0xFFFFFFFF),\n'
+              '            background = Color(0xFFF6F6F8),\n'
+              '            surface = Color(0xFFF6F6F8),\n'
+              '            surfaceContainer = Color(0xFFFFFFFF),\n'
+              '            surfaceContainerLow = Color(0xFFFFFFFF),\n'
+              '            surfaceContainerHigh = Color(0xFFF0F0F4),\n'
+              '        )\n'
+              '    }\n'
+              '    val oneUiShapes = Shapes(\n'
+              '        extraSmall = RoundedCornerShape(12.dp),\n'
+              '        small = RoundedCornerShape(16.dp),\n'
+              '        medium = RoundedCornerShape(24.dp),\n'
+              '        large = RoundedCornerShape(26.dp),\n'
+              '        extraLarge = RoundedCornerShape(28.dp),\n'
+              '    )\n'
+              '    MaterialExpressiveTheme(\n'
+              '        colorScheme = oneUiScheme,\n'
+              '        shapes = oneUiShapes,',
+              1,
+          )
+          mt.write_text(ms)
+          print('Patched One UI Material theme')
           PY
 
       - name: Setup Java 21
